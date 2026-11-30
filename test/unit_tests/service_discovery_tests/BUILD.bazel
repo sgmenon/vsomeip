@@ -11,9 +11,13 @@ cc_test(
         "-Wl,-rpath,$$ORIGIN",
     ],
     deps = [
-        "//:vsomeip-cfg",
-        "//:vsomeip-sd",
         "//test/unit_tests:test_main",
         "@googletest//:gtest",
-    ],
+    ] + select({
+        # The test uses the SD code directly. It never loads a plugin, but
+        # libvsomeip3-core references static_plugins() when the flag is on,
+        # and :vsomeip-plugins supplies that with the SD code.
+        "//:is_static_plugins_enabled": ["//:vsomeip-plugins"],
+        "//conditions:default": ["//:vsomeip-sd"],
+    }),
 )

@@ -6,9 +6,20 @@ cc_test(
     name = "e2e_tests",
     srcs = glob(["*.cpp"]),
     deps = [
-        "//:vsomeip",
-        "//:vsomeip-e2e",
         "//test/unit_tests:test_main",
         "@googletest//:gtest",
-    ],
+    ] + select({
+        # The test uses the E2E code directly. With --//:static_plugins
+        # that is :vsomeip-e2e-lib, which :vsomeip-lib already links, so
+        # naming it here adds no second copy. Linking libvsomeip3.so as
+        # well would.
+        "//:is_static_plugins_enabled": [
+            "//:vsomeip-e2e-lib",
+            "//:vsomeip-lib",
+        ],
+        "//conditions:default": [
+            "//:vsomeip",
+            "//:vsomeip-e2e",
+        ],
+    }),
 )

@@ -122,7 +122,7 @@ struct static_plugin_list {
     std::size_t size_;
 };
 
-// Weak, and not constexpr. See below.
+// Not constexpr. See below.
 static_plugin_list static_plugins() noexcept;
 
 } // namespace vsomeip_v3
@@ -142,9 +142,10 @@ static_plugin_list static_plugins() noexcept {
 The entries are a constexpr array. There is no registration call, no
 mutex, and no later entry that replaces an earlier one. The function that
 returns the array is not constexpr: a constexpr function is inline, and
-`plugin_manager` has to call one out-of-line symbol. On ELF that symbol is
-weak, so a binary that never defines it still links and every lookup
-misses.
+`plugin_manager` has to call one out-of-line symbol. The reference is
+strong: a binary that links vsomeip with the flag on and does not define
+`static_plugins` fails to link with an undefined symbol, rather than
+starting up with an empty list.
 
 The list is keyed by type only. There is one SD, one configuration, and at
 most one E2E plugin per process, so the name argument of
@@ -161,14 +162,23 @@ The dependency points from the application to the plugin libraries. Each
 plugin is an ordinary `DT_NEEDED` of the binary, resolved by the dynamic
 linker at start-up, and it shares core's copy of every third-party library.
 `vsomeip3-core` does not define the list and does not link the plugins.
-On ELF the declaration is weak, so a binary that never defines
-`static_plugins` still loads and every lookup misses.
+The plugin manager's reference to `static_plugins` is strong, so every
+binary that links core with the flag on needs a definition. In Bazel the
+routing layer, `//:vsomeip-lib` and so `libvsomeip3.so`, links
+`//:vsomeip-plugins` for that reason: `application_impl` and
+`routing_manager_impl`, the callers of `get_plugin`, live there. A binary
+that links only core, like `examples/sd_only_host`, depends on
+`//:vsomeip-plugins` itself.
 
 This tree's definition is
-`implementation/plugin/registration/register_plugins.cpp`. Nothing else
+`implementation/plugin/registration/register_plugins.cpp`. It is declared
+weak, so an application that needs a different list (an out-of-tree SD or
+E2E plugin, or no plugins at all, as in `examples/sd_only_host`) defines
+`static_plugins` itself and its strong definition wins. Nothing else
 references that file, so an archive link would drop it. The Bazel target
 `//:vsomeip-plugins` is `alwayslink` and passes `-Wl,-u` for
-`static_plugins`. No vsomeip library depends on it. CMake has no
+`static_plugins`. Only `//:vsomeip-lib` depends on it, and only with the
+flag on. CMake has no
 equivalent target. A CMake application compiles `register_plugins.cpp`
 into its own sources, as `examples/routingmanagerd/CMakeLists.txt` does,
 and exports the symbol so the shared library can call it.
@@ -199,10 +209,16 @@ When the flag is on:
   `plugin_manager` header does not change.
 - `VSOMEIP_SD_MODULE` and `VSOMEIP_E2E_PROTECTION_MODULE` are ignored.
   Setting either logs a warning.
-- The plugin `.so` targets are still built and still shipped. Binaries
-  link them directly instead of loading them by name.
-- A binary that creates an application depends on `//:vsomeip-plugins`.
-  That list includes the configuration plugin, which
+- In Bazel, the plugin `.so` targets (`//:vsomeip3-sd`, `//:vsomeip3-cfg`,
+  `//:vsomeip3-e2e` and the `cc_import`s over them) are incompatible while
+  `--//:static_plugins` is on, so `bazel build //...` skips them. A binary
+  that linked one of them and `//:vsomeip-plugins` would carry two copies of
+  the plugin code. With the flag off they build as before.
+- A binary that links `//:vsomeip-lib` or `//:vsomeip` gets
+  `//:vsomeip-plugins` with it when the flag is on, and its weak list can
+  be replaced as above. With the flag off the binary names
+  `//:vsomeip-plugins` itself, which resolves to the plugin `.so` imports.
+  The list includes the configuration plugin, which
   `application_impl::init` fetches when
   `VSOMEIP_ENABLE_MULTIPLE_ROUTING_MANAGERS` is off. With the define on
   (the Bazel default) the configuration entry is unused.

@@ -9,8 +9,12 @@
 #   * `:vsomeip-core-import`  → libvsomeip3-core.so (wire-level subset)
 #   * `:vsomeip-sd`           → libvsomeip3-sd.so.3 (SD plugin)
 #
-# The binary constructs `service_discovery_impl` itself, so it needs no
-# plugin registration.
+# With --//:static_plugins the libvsomeip3-sd.so.3 target is incompatible.
+# The binary links `:vsomeip-plugins` instead, which carries the SD code and
+# the standard `static_plugins()` list. The binary constructs
+# `service_discovery_impl` itself and never asks the plugin manager for a
+# plugin. It needs the list only because libvsomeip3-core references
+# `static_plugins()`.
 
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 
@@ -24,7 +28,9 @@ cc_binary(
         "-Wl,-rpath,$$ORIGIN",
     ],
     deps = [
-        "//:vsomeip-sd",
         "@boost.asio",
-    ],
+    ] + select({
+        "//:is_static_plugins_enabled": ["//:vsomeip-plugins"],
+        "//conditions:default": ["//:vsomeip-sd"],
+    }),
 )

@@ -52,12 +52,9 @@ plugin_manager_impl::~plugin_manager_impl() {
 
 namespace {
 
-// static_plugins is a weak symbol. Its address is null when this binary
-// does not define the list.
+// static_plugins is defined by the application. A binary that links this
+// library and does not define it fails to link.
 create_plugin_func find_static_plugin(plugin_type_e _type) {
-    if (static_plugins == nullptr) {
-        return nullptr;
-    }
     const static_plugin_list its_list = static_plugins();
     for (std::size_t i = 0; i < its_list.size_; ++i) {
         const static_plugin_entry& its_entry = its_list.entries_[i];

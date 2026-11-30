@@ -6,7 +6,6 @@ cc_test(
     name = "configuration_version_tests",
     srcs = glob(["*.cpp"]),
     deps = [
-        "//:vsomeip-cfg",
         "//:vsomeip-lib",
         "//test/unit_tests:test_main",
         "@googletest//:gtest",

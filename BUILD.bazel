@@ -23,7 +23,8 @@ config_setting(
 
 # When True, plugin_manager resolves plugins from the constexpr list
 # static_plugins() (see interface/vsomeip/plugin_registry.hpp) and never
-# dlopens. Applications provide that list by depending on `:vsomeip-plugins`.
+# dlopens. `:vsomeip-lib` links the default list, `:vsomeip-plugins`, and an
+# application may replace it by defining static_plugins() itself.
 # See documentation/static-plugin-registry.md.
 bool_flag(
     name = "static_plugins",
@@ -34,6 +35,16 @@ config_setting(
     name = "is_static_plugins_enabled",
     flag_values = {":static_plugins": "True"},
 )
+
+# With --//:static_plugins the plugins are linked into the application as
+# cc_libraries (see `:vsomeip-plugins`). The plugin shared libraries
+# (libvsomeip3-{cfg,sd,e2e}.so.3) would carry a second copy of the same code,
+# so they are not built in that mode. Targets that depend on them become
+# incompatible too, and `bazel build //...` skips them.
+PLUGIN_SHARED_LIBRARY_COMPATIBILITY = select({
+    ":is_static_plugins_enabled": ["@platforms//:incompatible"],
+    "//conditions:default": [],
+})
 
 string_flag(
     name = "diagnosis_address",
@@ -530,10 +541,19 @@ cc_library(
     #
     # `:vsomeip-internal-hdrs` is now listed explicitly here because the
     # `:vsomeip-core` cc_import deliberately does not propagates it
+    #
+    # With --//:static_plugins, `application_impl` and `routing_manager_impl`
+    # (the callers of plugin_manager::get_plugin) are in this library, so it
+    # carries the default static_plugins() list. The definition is weak: an
+    # application's own static_plugins() replaces it. The plugin .so targets
+    # are incompatible in that mode, so nothing else holds a second copy.
     deps = [
         ":vsomeip-core",
         ":vsomeip-internal-hdrs",
-    ],
+    ] + select({
+        ":is_static_plugins_enabled": [":vsomeip-plugins"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_shared_library(
@@ -560,7 +580,7 @@ cc_import(
 )
 
 # =============================================================================
-# Configuration library (vsomeip-cfg)
+# Configuration library (vsomeip-cfg-lib, vsomeip3-cfg, vsomeip-cfg)
 # When --//:multiple_routing_managers_enabled=False this is the .so that
 # applications dlopen to get a `configuration` implementation. When the
 # flag is True, `configuration_impl.cpp` is folded into libvsomeip3-core.so
@@ -578,13 +598,13 @@ VSOMEIP_CFG_SRCS = select({
 })
 
 cc_library(
-    name = "vsomeip-cfg",
+    name = "vsomeip-cfg-lib",
     srcs = VSOMEIP_CFG_SRCS,
     hdrs = VSOMEIP_INTERNAL_HDRS,
     copts = VSOMEIP_COPTS,
     defines = VSOMEIP_DEFINES,
     linkopts = VSOMEIP_LINKOPTS,
-    # vsomeip-cfg only needs the core symbols (logger, plugin_manager,
+    # vsomeip-cfg-lib only needs the core symbols (logger, plugin_manager,
     # configuration interface). The dlopen-time link is wired via
     # cc_shared_library.dynamic_deps below.
     deps = [
@@ -596,8 +616,9 @@ cc_library(
 cc_shared_library(
     name = "vsomeip3-cfg-unversioned",
     dynamic_deps = [":vsomeip3-core"],
+    target_compatible_with = PLUGIN_SHARED_LIBRARY_COMPATIBILITY,
     user_link_flags = ["-Wl,-soname,libvsomeip3-cfg.so.3"],
-    deps = [":vsomeip-cfg"],
+    deps = [":vsomeip-cfg-lib"],
 )
 
 # Create versioned library name that vsomeip expects
@@ -607,6 +628,16 @@ genrule(
     outs = ["libvsomeip3-cfg.so.3"],
     cmd = "cp $(location :vsomeip3-cfg-unversioned) $@",
     visibility = ["//visibility:public"],
+)
+
+cc_import(
+    name = "vsomeip-cfg",
+    shared_library = ":vsomeip3-cfg",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":vsomeip-core",
+        ":vsomeip-internal-hdrs",
+    ],
 )
 
 # =============================================================================
@@ -660,6 +691,7 @@ cc_library(
 cc_shared_library(
     name = "vsomeip3-sd-unversioned",
     dynamic_deps = [":vsomeip3-core"],
+    target_compatible_with = PLUGIN_SHARED_LIBRARY_COMPATIBILITY,
     # Stamp DT_SONAME so the file produced here advertises the name the
     # plugin manager dlopens (`internal.hpp` → VSOMEIP_SD_LIBRARY) and the
     # genrule below renames it to. Any downstream binary that DT_NEEDED's
@@ -736,6 +768,7 @@ cc_library(
 cc_shared_library(
     name = "vsomeip3-e2e-unversioned",
     dynamic_deps = [":vsomeip3-core"],
+    target_compatible_with = PLUGIN_SHARED_LIBRARY_COMPATIBILITY,
     user_link_flags = ["-Wl,-soname,libvsomeip3-e2e.so.3"],
     deps = [":vsomeip-e2e-lib"],
 )
@@ -759,21 +792,14 @@ cc_import(
     ],
 )
 
-cc_import(
-    name = "vsomeip-cfg-import",
-    shared_library = ":vsomeip3-cfg",
-    deps = [
-        ":vsomeip-core",
-        ":vsomeip-internal-hdrs",
-    ],
-)
-
 # =============================================================================
 # Link-time plugin registration
 #
-# A binary depends on this and nothing else. --//:static_plugins selects
-# what that dependency means: the plugin cc_libraries, archived into the
-# binary, or the plugin .so files, which dlopen finds already loaded.
+# --//:static_plugins selects what this target means: the plugin
+# cc_libraries, archived into the binary, or the plugin .so files, which
+# dlopen finds already loaded. With the flag on `:vsomeip-lib` depends on it.
+# A binary that links only `:vsomeip-core` and needs the list depends on it
+# directly. With the flag off, a binary that dlopens plugins depends on it.
 # `alwayslink` keeps register_plugins.cpp. static_plugins() lists service
 # discovery and configuration together, and E2E beside them; drop the E2E
 # entry to leave that plugin unregistered. `-u` keeps the definition in the
@@ -790,12 +816,12 @@ cc_library(
         ":vsomeip_hdrs",
     ] + select({
         ":is_static_plugins_enabled": [
-            ":vsomeip-cfg",
+            ":vsomeip-cfg-lib",
             ":vsomeip-e2e-lib",
             ":vsomeip-sd-lib",
         ],
         "//conditions:default": [
-            ":vsomeip-cfg-import",
+            ":vsomeip-cfg",
             ":vsomeip-e2e",
             ":vsomeip-sd",
         ],

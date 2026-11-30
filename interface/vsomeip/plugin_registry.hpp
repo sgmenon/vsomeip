@@ -26,7 +26,7 @@ struct static_plugin_list {
 /**
  * The plugins linked into this process.
  *
- * Define this once, in the application. The entries are a constexpr array,
+ * Define this once, or take the default (see below). The entries are a constexpr array,
  * so the list is fixed at compile time: nothing adds to it and nothing
  * replaces an entry. A build with VSOMEIP_STATIC_PLUGINS reads it from
  * plugin_manager::get_plugin and does not dlopen. Without that define the
@@ -34,8 +34,11 @@ struct static_plugin_list {
  *
  * The function itself is not constexpr. A constexpr function is inline, and
  * this has to be one out-of-line symbol so the plugin manager can call it.
- * On ELF the declaration is weak: a binary that does not define it has an
- * empty list.
+ * The plugin manager's reference is a plain, strong one: a binary that links
+ * vsomeip with VSOMEIP_STATIC_PLUGINS and does not define it fails to link.
+ * The default definition in the plugin registration library is weak, so an
+ * application that needs a different list defines its own and that one wins.
+ * In Bazel, //:vsomeip-lib links that library when static plugins are on.
  *
  * Service discovery and configuration belong in the list together. Leave a
  * type out, E2E in particular, and that plugin is not registered.
@@ -49,11 +52,7 @@ struct static_plugin_list {
  *       return {k_plugins, std::size(k_plugins)};
  *   }
  */
-static_plugin_list static_plugins() noexcept
-#if defined(__GNUC__) || defined(__clang__)
-        __attribute__((weak))
-#endif
-        ;
+static_plugin_list static_plugins() noexcept;
 
 } // namespace vsomeip_v3
 
