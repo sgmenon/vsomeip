@@ -23,6 +23,11 @@ constexpr vsomeip_v3::static_plugin_entry k_plugins[] = {
 
 namespace vsomeip_v3 {
 
+// Weak, so an application that needs a different list (a custom E2E or SD
+// plugin, say) defines static_plugins itself and that definition wins.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak))
+#endif
 static_plugin_list static_plugins() noexcept {
     return {k_plugins, std::size(k_plugins)};
 }

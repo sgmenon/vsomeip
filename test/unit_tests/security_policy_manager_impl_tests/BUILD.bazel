@@ -30,7 +30,6 @@ cc_test(
     # bin dir to the include path so it can be #included by name.
     includes = ["."],
     deps = [
-        "//:vsomeip-cfg",
         "//:vsomeip-lib",
         "//test/common:vsomeip_utilities",
         "//test/unit_tests:test_main",

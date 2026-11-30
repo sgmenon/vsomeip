@@ -15,10 +15,15 @@ pkg_files(
     srcs = [
         "//:vsomeip3",
         "//:vsomeip3-core",
-        "//:vsomeip3-sd",
-        "//:vsomeip3-cfg",
-        "//:vsomeip3-e2e",
-    ],
+    ] + select({
+        # With --//:static_plugins the plugins are inside the applications.
+        "//:is_static_plugins_enabled": [],
+        "//conditions:default": [
+            "//:vsomeip3-cfg",
+            "//:vsomeip3-e2e",
+            "//:vsomeip3-sd",
+        ],
+    }),
     prefix = "app/lib",
     visibility = ["//visibility:private"],
 )
