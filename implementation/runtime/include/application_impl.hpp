@@ -10,7 +10,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <future>
 #include <map>
 #include <mutex>
 #include <set>
@@ -22,6 +21,7 @@
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/ip/address.hpp>
 
 #include <vsomeip/export.hpp>
@@ -253,15 +253,8 @@ private:
     void register_availability_handler_unlocked(service_t _service, instance_t _instance, const availability_state_handler_t& _handler,
                                                 major_version_t _major, minor_version_t _minor);
 
-    void main_dispatch();
-    void dispatch();
-    void invoke_handler(std::shared_ptr<sync_handler>& _handler);
-    std::shared_ptr<sync_handler> get_next_handler();
-    void reschedule_availability_handler(const std::shared_ptr<sync_handler>& _handler);
+    void invoke_handler(const std::shared_ptr<sync_handler>& _handler);
     send_completion_state_ptr_t make_send_completion_latch(send_completion_handler_t _completion) const;
-    bool has_active_dispatcher();
-    bool is_active_dispatcher(const std::thread::id& _id) const;
-    void remove_elapsed_dispatchers();
 
     void shutdown();
 
@@ -280,6 +273,7 @@ private:
 
     void watchdog_cbk(boost::system::error_code const& _error);
 
+    // Caller must hold handlers_mutex_.
     void notify_dispatch();
     void drain_dispatched_handlers();
 
@@ -288,10 +282,6 @@ private:
     const std::deque<message_handler_t>& find_handlers(service_t _service, instance_t _instance, method_t _method) const;
 
     void invoke_availability_handler(service_t _service, instance_t _instance, major_version_t _major, minor_version_t _minor);
-
-    void increment_active_threads();
-    void decrement_active_threads();
-    std::uint16_t get_active_threads() const;
 
     using availability_state_t =
             std::map<service_t, std::map<instance_t, std::map<major_version_t, std::map<minor_version_t, availability_state_e>>>>;
@@ -326,6 +316,8 @@ private:
     bool external_io_;
     std::vector<std::shared_ptr<std::thread>> io_threads_;
     std::shared_ptr<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> work_;
+    // All user handlers run here, one at a time and in the order they were queued.
+    boost::asio::strand<boost::asio::io_context::executor_type> dispatch_strand_;
 
     // Proxy to or the Routing Manager itself
     std::shared_ptr<routing_manager> routing_;
@@ -376,45 +368,21 @@ private:
 
     // Dispatching
     std::atomic<bool> is_dispatching_;
-    // Dispatcher threads
-    std::map<std::thread::id, std::shared_ptr<std::thread>> dispatchers_;
-    // Dispatcher threads that elapsed and can be removed
-    std::set<std::thread::id> elapsed_dispatchers_;
-    // Dispatcher threads that are running
-    std::set<std::thread::id> running_dispatchers_;
-    // Mutex to protect access to dispatchers_ & elapsed_dispatchers_
-    mutable std::mutex dispatcher_mutex_;
-
-    // Map of promises/futures to check status of dispatcher threads
-    std::map<std::thread::id, std::future<void>> dispatchers_control_;
-
-    // Condition to wakeup the dispatcher thread
-    bool elapse_unactive_dispatchers_;
-    mutable std::condition_variable dispatcher_condition_;
-    std::size_t max_dispatchers_;
+    // A drain of handlers_ is posted to dispatch_strand_ and has not finished. Guarded by handlers_mutex_.
+    bool drain_scheduled_;
+    // Handlers running longer than this are reported as blocking.
     std::size_t max_dispatch_time_;
-
-    // Counter for dispatcher threads
-    std::atomic<uint16_t> dispatcher_counter_;
-    std::size_t max_detached_thread_wait_time;
 
     std::condition_variable stop_cv_;
     std::mutex start_stop_mutex_;
     std::atomic_bool stopped_;
     std::thread stop_thread_;
 
-    std::condition_variable block_stop_cv_;
-    std::mutex block_stop_mutex_;
-    bool block_stop_condition_;
-
     bool is_routing_manager_host_;
 
     // Event subscriptions
     std::mutex subscriptions_mutex_;
     std::map<service_t, std::map<instance_t, std::map<event_t, std::map<eventgroup_t, bool>>>> subscriptions_;
-
-    std::thread::id stop_caller_id_;
-    std::thread::id start_caller_id_;
 
     bool stopped_called_;
 
@@ -432,8 +400,6 @@ private:
 
     bool client_side_logging_;
     std::set<std::tuple<service_t, instance_t>> client_side_logging_filter_;
-
-    service_instance_map<std::deque<std::shared_ptr<sync_handler>>> availability_handlers_;
 
     vsomeip_sec_client_t sec_client_;
 

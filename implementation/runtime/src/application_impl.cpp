@@ -55,13 +55,13 @@ application_impl::application_impl(const std::string& _name, const std::string& 
     io_(*owned_io_),
     external_io_(false),
     work_{std::make_shared<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(io_.get_executor())},
+    dispatch_strand_{boost::asio::make_strand(io_)},
     routing_{nullptr}, state_{state_type_e::ST_DEREGISTERED}, security_mode_{security_mode_e::SM_ON},
 #ifdef VSOMEIP_ENABLE_SIGNAL_HANDLING
     signals_{io_, SIGINT, SIGTERM},
 #endif
-    is_dispatching_{false}, max_dispatchers_{VSOMEIP_DEFAULT_MAX_DISPATCHERS}, max_dispatch_time_{VSOMEIP_DEFAULT_MAX_DISPATCH_TIME},
-    dispatcher_counter_{0}, max_detached_thread_wait_time{VSOMEIP_MAX_WAIT_TIME_DETACHED_THREADS}, stopped_{false},
-    block_stop_condition_{false}, is_routing_manager_host_{false}, stopped_called_{false}, watchdog_timer_{io_},
+    is_dispatching_{false}, drain_scheduled_{false}, max_dispatch_time_{VSOMEIP_DEFAULT_MAX_DISPATCH_TIME}, stopped_{false},
+    is_routing_manager_host_{false}, stopped_called_{false}, watchdog_timer_{io_},
     client_side_logging_{false}, has_session_handling_{true} {
 }
 
@@ -73,13 +73,13 @@ application_impl::application_impl(const std::string& _name, const std::string& 
     owned_io_(),
     io_(_io),
     external_io_(true),
+    dispatch_strand_{boost::asio::make_strand(io_)},
     routing_{nullptr}, state_{state_type_e::ST_DEREGISTERED}, security_mode_{security_mode_e::SM_ON},
 #ifdef VSOMEIP_ENABLE_SIGNAL_HANDLING
     signals_{io_, SIGINT, SIGTERM},
 #endif
-    is_dispatching_{false}, max_dispatchers_{VSOMEIP_DEFAULT_MAX_DISPATCHERS}, max_dispatch_time_{VSOMEIP_DEFAULT_MAX_DISPATCH_TIME},
-    dispatcher_counter_{0}, max_detached_thread_wait_time{VSOMEIP_MAX_WAIT_TIME_DETACHED_THREADS}, stopped_{false},
-    block_stop_condition_{false}, is_routing_manager_host_{false}, stopped_called_{false}, watchdog_timer_{io_},
+    is_dispatching_{false}, drain_scheduled_{false}, max_dispatch_time_{VSOMEIP_DEFAULT_MAX_DISPATCH_TIME}, stopped_{false},
+    is_routing_manager_host_{false}, stopped_called_{false}, watchdog_timer_{io_},
     client_side_logging_{false}, has_session_handling_{true} {
 }
 
@@ -100,38 +100,34 @@ application_impl::~application_impl() {
         }
     }
 #endif
-    try {
-        if (stop_thread_.joinable()) {
-            stop_thread_.detach();
+    // The shutdown thread holds a reference to this application, so it may be the one destroying it.
+    auto join_unless_self = [](std::thread& _thread) {
+        if (_thread.joinable()) {
+            if (_thread.get_id() == std::this_thread::get_id()) {
+                _thread.detach();
+            } else {
+                _thread.join();
+            }
         }
+    };
+
+    try {
+        join_unless_self(stop_thread_);
     } catch (const std::exception& e) {
         std::cerr << __func__ << " catched exception (shutdown): " << e.what() << std::endl;
     }
 
     try {
-        std::scoped_lock its_lock_start_stop{start_stop_mutex_};
-        for (const auto& t : io_threads_) {
-            if (t->joinable()) {
-                // NOTE: detach does not block, hence why mutex is not released/re-acquired
-                t->detach();
-            }
+        std::vector<std::shared_ptr<std::thread>> its_threads;
+        {
+            std::scoped_lock its_lock_start_stop{start_stop_mutex_};
+            its_threads.swap(io_threads_);
         }
-        io_threads_.clear();
+        for (const auto& t : its_threads) {
+            join_unless_self(*t);
+        }
     } catch (const std::exception& e) {
         std::cerr << __func__ << " catched exception (io threads): " << e.what() << std::endl;
-    }
-
-    try {
-        std::scoped_lock its_lock{dispatcher_mutex_};
-        for (const auto& its_dispatcher : dispatchers_) {
-            if (its_dispatcher.second->joinable()) {
-                // NOTE: detach does not block, hence why mutex is not released/re-acquired
-                its_dispatcher.second->detach();
-            }
-        }
-        dispatchers_.clear();
-    } catch (const std::exception& e) {
-        std::cerr << __func__ << " catched exception (dispatchers): " << e.what() << std::endl;
     }
 }
 
@@ -263,11 +259,11 @@ bool application_impl::init() {
         VSOMEIP_INFO << "Initializing vsomeip (" VSOMEIP_VERSION ") application \"" << name_ << "\".";
         client_ = its_configuration->get_id(name_);
 
-        // Max dispatchers is the configured maximum number of dispatchers and
-        // the main dispatcher
-        max_dispatchers_ = its_configuration->get_max_dispatchers(name_) + 1;
         max_dispatch_time_ = its_configuration->get_max_dispatch_time(name_);
-        max_detached_thread_wait_time = its_configuration->get_max_detached_thread_wait_time(name_);
+        if (its_configuration->get_max_dispatchers(name_) != VSOMEIP_DEFAULT_MAX_DISPATCHERS) {
+            VSOMEIP_WARNING << "application: " << name_
+                            << " configures max_dispatchers, which is ignored: handlers run one at a time and must not block.";
+        }
 
         has_session_handling_ = its_configuration->has_session_handling(name_);
         if (!has_session_handling_)
@@ -315,7 +311,7 @@ bool application_impl::init() {
         its_connector->configure(its_trace_configuration);
 
         VSOMEIP_INFO << "Application(" << (name_ != "" ? name_ : "unnamed") << ", " << std::hex << std::setfill('0') << std::setw(4)
-                     << client_ << ") is initialized (" << std::dec << max_dispatchers_ << ", " << max_dispatch_time_ << ").";
+                     << client_ << ") is initialized (" << std::dec << max_dispatch_time_ << ").";
 
         is_initialized_ = true;
     }
@@ -381,37 +377,26 @@ void application_impl::start() {
             return;
         }
         if (stopped_) {
-            {
-                std::scoped_lock its_lock_start_stop{block_stop_mutex_};
-                block_stop_condition_ = true;
-                block_stop_cv_.notify_all();
-            }
-
             stopped_ = false;
             return;
         }
         stopped_ = false;
         stopped_called_ = false;
+        // One thread more than configured, so that a slow handler on the dispatch strand
+        // cannot starve socket and timer completions.
         VSOMEIP_INFO << "Starting vsomeip application \"" << name_ << "\" (" << std::hex << std::setfill('0') << std::setw(4) << client_
-                     << ") using " << std::dec << io_thread_count << " threads"
+                     << ") using " << std::dec << io_thread_count + 1 << " threads"
 #if defined(__linux__) || defined(__QNX__)
                      << " I/O nice " << io_thread_nice_level
 #endif
                 ;
 
-        start_caller_id_ = std::this_thread::get_id();
         {
-            std::scoped_lock its_lock_inner{dispatcher_mutex_};
+            std::scoped_lock its_handlers_lock{handlers_mutex_};
             is_dispatching_ = true;
-            elapse_unactive_dispatchers_ = false;
-            std::packaged_task<void()> dispatcher_task_(std::bind(&application_impl::main_dispatch, shared_from_this()));
-            std::future<void> dispatcher_future_ = dispatcher_task_.get_future();
-            auto its_main_dispatcher = std::make_shared<std::thread>(std::move(dispatcher_task_));
-
-            dispatchers_control_[its_main_dispatcher->get_id()] = std::move(dispatcher_future_);
-
-            dispatchers_[its_main_dispatcher->get_id()] = its_main_dispatcher;
-            increment_active_threads();
+            if (!handlers_.empty()) {
+                notify_dispatch();
+            }
         }
 
         if (stop_thread_.joinable()) {
@@ -422,7 +407,7 @@ void application_impl::start() {
         if (routing_)
             routing_->start();
 
-        for (size_t i = 0; i < io_thread_count - 1; i++) {
+        for (size_t i = 0; i < io_thread_count; i++) {
             auto its_thread = std::make_shared<std::thread>([this, i, io_thread_nice_level] {
 #if defined(__linux__)
                 {
@@ -500,11 +485,6 @@ void application_impl::start() {
             VSOMEIP_ERROR << "application_impl::start() caught exception: " << e.what();
         }
     }
-    {
-        std::scoped_lock its_lock_start_stop{block_stop_mutex_};
-        block_stop_condition_ = true;
-        block_stop_cv_.notify_all();
-    }
 
     {
         std::scoped_lock its_lock{start_stop_mutex_};
@@ -524,34 +504,18 @@ void application_impl::stop() {
     VSOMEIP_INFO << "Stopping vsomeip application \"" << name_ << "\" (" << std::hex << std::setfill('0') << std::setw(4) << client_
                  << ").";
 
-    bool block = true;
     {
         std::scoped_lock its_lock_start_stop{start_stop_mutex_};
         if (stopped_called_) {
             return;
         }
-        stop_caller_id_ = std::this_thread::get_id();
         stopped_ = true;
         stopped_called_ = true;
-        for (const auto& thread : io_threads_) {
-            if (thread->get_id() == std::this_thread::get_id()) {
-                block = false;
-            }
-        }
-        if (start_caller_id_ == stop_caller_id_) {
-            block = false;
-        }
     }
 
     {
         std::scoped_lock its_lock_start_stop{start_stop_mutex_};
         stop_cv_.notify_one();
-    }
-
-    if (block) {
-        std::unique_lock<std::mutex> block_stop_lock(block_stop_mutex_);
-        block_stop_cv_.wait_for(block_stop_lock, std::chrono::milliseconds(1000), [this] { return block_stop_condition_; });
-        block_stop_condition_ = false;
     }
 }
 
@@ -1439,20 +1403,6 @@ void application_impl::set_client(const client_t& _client) {
             pthread_setname_np(io_threads_[i]->native_handle(), s.str().c_str());
         }
     }
-    // dispatch thread(s)
-    {
-        std::scoped_lock its_lock{dispatcher_mutex_};
-
-        // cannot distinguish main vs secondary dispatchers, so name them all equally
-        // they are not numbered anyhow, and secondary dispatchers are temporary - there is likely
-        // none at all
-        std::stringstream s;
-        s << std::hex << std::setfill('0') << std::setw(4) << client_ << "_m_dispatch";
-
-        for (const auto& [id, thread] : dispatchers_) {
-            pthread_setname_np(thread->native_handle(), s.str().c_str());
-        }
-    }
     // stop thread
     {
         std::scoped_lock its_lock{start_stop_mutex_};
@@ -1751,231 +1701,18 @@ routing_manager* application_impl::get_routing_manager() const {
     return routing_.get();
 }
 
-void application_impl::main_dispatch() {
-    utility::set_thread_niceness(configuration_->get_io_thread_nice_level(name_));
-#if defined(__linux__) || defined(__QNX__)
-    {
-        std::stringstream s;
-        s << std::hex << std::setfill('0') << std::setw(4) << client_ << "_m_dispatch";
-        pthread_setname_np(pthread_self(), s.str().c_str());
-    }
-#endif
-    const std::thread::id its_id = std::this_thread::get_id();
-
-    VSOMEIP_INFO << "Started thread " << std::hex << std::setfill('0') << std::setw(4) << client_ << "_m_dispatch"
-                 << ", application '" << name_ << "', id " << std::hex << its_id
-#if defined(__linux__)
-                 << ", tid " << std::dec << static_cast<int>(syscall(SYS_gettid))
-#endif
-            ;
-
-    std::unique_lock<std::mutex> its_lock(handlers_mutex_);
-    while (is_dispatching_) {
-        if (handlers_.empty() || !is_active_dispatcher(its_id)) {
-            // Cancel other waiting dispatcher
-            elapse_unactive_dispatchers_ = true;
-            dispatcher_condition_.notify_all();
-            // Wait for new handlers to execute
-            dispatcher_condition_.wait(
-                    its_lock, [this, &its_id] { return !is_dispatching_ || (!handlers_.empty() && is_active_dispatcher(its_id)); });
-            elapse_unactive_dispatchers_ = false;
-        } else {
-            std::shared_ptr<sync_handler> its_handler;
-            while (is_dispatching_ && is_active_dispatcher(its_id) && (its_handler = get_next_handler())) {
-                its_lock.unlock();
-                invoke_handler(its_handler);
-
-                if (!is_dispatching_)
-                    break;
-
-                its_lock.lock();
-
-                reschedule_availability_handler(its_handler);
-                remove_elapsed_dispatchers();
-
-#ifdef _WIN32
-                if (!is_dispatching_) {
-                    its_lock.unlock();
-                    break;
-                }
-#endif
-            }
-        }
-    }
-
-    VSOMEIP_INFO << "Stopped thread " << std::hex << std::setfill('0') << std::setw(4) << client_ << "_m_dispatch"
-                 << ", application '" << name_ << "', id " << std::hex << its_id
-#if defined(__linux__)
-                 << ", tid " << std::dec << static_cast<int>(syscall(SYS_gettid))
-#endif
-            ;
-}
-
-void application_impl::dispatch() {
-#if defined(__linux__)
-    {
-        std::stringstream s;
-        s << std::hex << std::setfill('0') << std::setw(4) << client_ << "_dispatch";
-        pthread_setname_np(pthread_self(), s.str().c_str());
-    }
-#endif
-    const std::thread::id its_id = std::this_thread::get_id();
-
-    VSOMEIP_INFO << "Started thread " << std::hex << std::setfill('0') << std::setw(4) << client_ << "_dispatch"
-                 << ", application '" << name_ << "', id " << std::hex << its_id
-#if defined(__linux__)
-                 << ", tid " << std::dec << static_cast<int>(syscall(SYS_gettid))
-#endif
-            ;
-
-    std::unique_lock<std::mutex> its_lock(handlers_mutex_);
-    while (is_active_dispatcher(its_id)) {
-        if (is_dispatching_ && handlers_.empty()) {
-            dispatcher_condition_.wait(its_lock, [this] { return !is_dispatching_ || !handlers_.empty() || elapse_unactive_dispatchers_; });
-
-            // Maybe woken up from main dispatcher
-            if (handlers_.empty() && !is_active_dispatcher(its_id)) {
-                if (!is_dispatching_) {
-                    return;
-                }
-                std::scoped_lock its_lock_inner{dispatcher_mutex_};
-                elapsed_dispatchers_.insert(its_id);
-                return;
-            }
-        } else {
-            std::shared_ptr<sync_handler> its_handler;
-            while (is_dispatching_ && is_active_dispatcher(its_id) && (its_handler = get_next_handler())) {
-                its_lock.unlock();
-                invoke_handler(its_handler);
-
-                if (!is_dispatching_)
-                    return;
-
-                its_lock.lock();
-
-                reschedule_availability_handler(its_handler);
-                remove_elapsed_dispatchers();
-            }
-        }
-    }
-    if (is_dispatching_) {
-        std::scoped_lock its_lock_inner{dispatcher_mutex_};
-        elapsed_dispatchers_.insert(its_id);
-    }
-    dispatcher_condition_.notify_all();
-
-    VSOMEIP_INFO << "Stopped thread " << std::hex << std::setfill('0') << std::setw(4) << client_ << "_dispatch"
-                 << ", application '" << name_ << "', id " << std::hex << its_id
-#if defined(__linux__)
-                 << ", tid " << std::dec << static_cast<int>(syscall(SYS_gettid))
-#endif
-            ;
-}
-
-std::shared_ptr<application_impl::sync_handler> application_impl::get_next_handler() {
-    std::shared_ptr<sync_handler> its_next_handler;
-    while (!handlers_.empty() && !its_next_handler) {
-        its_next_handler = handlers_.front();
-        handlers_.pop_front();
-
-        // Check handler
-        if (its_next_handler->handler_type_ == handler_type_e::AVAILABILITY) {
-            const service_instance_t its_si_pair{its_next_handler->service_id_, its_next_handler->instance_id_};
-
-            auto found_si = availability_handlers_.find(its_si_pair);
-            if (found_si != availability_handlers_.end() && !found_si->second.empty() && found_si->second.front() != its_next_handler) {
-                found_si->second.push_back(its_next_handler);
-                // There is a running availability handler for this service.
-                // Therefore, this one must wait...
-                its_next_handler = nullptr;
-            } else {
-                availability_handlers_[its_si_pair].push_back(its_next_handler);
-            }
-        } else if (its_next_handler->handler_type_ == handler_type_e::MESSAGE) {
-            const service_instance_t its_si_pair{its_next_handler->service_id_, its_next_handler->instance_id_};
-
-            auto found_si = availability_handlers_.find(its_si_pair);
-            if (found_si != availability_handlers_.end() && found_si->second.size() > 1) {
-                // The message comes after the next availability handler
-                // Therefore, queue it to the last one
-                found_si->second.push_back(its_next_handler);
-                its_next_handler = nullptr;
-            }
-        }
-    }
-
-    return its_next_handler;
-}
-
-void application_impl::reschedule_availability_handler(const std::shared_ptr<sync_handler>& _handler) {
-    if (_handler->handler_type_ == handler_type_e::AVAILABILITY) {
-        const service_instance_t its_si_pair{_handler->service_id_, _handler->instance_id_};
-
-        auto found_si = availability_handlers_.find(its_si_pair);
-        if (found_si != availability_handlers_.end()) {
-            if (!found_si->second.empty() && found_si->second.front() == _handler) {
-                found_si->second.pop_front();
-
-                // If there are other availability handlers pending, schedule
-                //  them and all handlers that were queued because of them
-                for (auto it = found_si->second.rbegin(); it != found_si->second.rend(); it++) {
-                    handlers_.push_front(*it);
-                }
-                availability_handlers_.erase(found_si);
-            }
-            return;
-        }
-        VSOMEIP_WARNING << __func__ << ": An unknown availability handler returned!";
-    }
-}
-
-void application_impl::invoke_handler(std::shared_ptr<sync_handler>& _handler) {
+void application_impl::invoke_handler(const std::shared_ptr<sync_handler>& _handler) {
     const std::thread::id its_id = std::this_thread::get_id();
 
     auto its_sync_handler = std::make_shared<sync_handler>(_handler->service_id_, _handler->instance_id_, _handler->method_id_,
                                                            _handler->session_id_, _handler->eventgroup_id_, _handler->handler_type_);
 
+    // Runs on another I/O thread; only reports, as handlers must not block.
     boost::asio::steady_timer its_dispatcher_timer(io_);
     its_dispatcher_timer.expires_after(std::chrono::milliseconds(max_dispatch_time_));
     its_dispatcher_timer.async_wait([this, its_sync_handler](const boost::system::error_code& _error) {
         if (!_error) {
             print_blocking_call(its_sync_handler);
-            if (has_active_dispatcher()) {
-                std::scoped_lock its_lock{handlers_mutex_};
-                dispatcher_condition_.notify_all();
-            } else {
-                // If possible, create a new dispatcher thread to unblock.
-                // If this is _not_ possible, dispatching is blocked until
-                // at least one of the active handler calls returns.
-                while (is_dispatching_) {
-                    if (dispatcher_mutex_.try_lock()) {
-                        if (dispatchers_.size() < max_dispatchers_) {
-                            if (is_dispatching_) {
-                                std::packaged_task<void()> dispatcher_task_(std::bind(&application_impl::dispatch, shared_from_this()));
-                                std::future<void> dispatcher_future_ = dispatcher_task_.get_future();
-                                auto its_dispatcher = std::make_shared<std::thread>(std::move(dispatcher_task_));
-
-                                dispatchers_control_[its_dispatcher->get_id()] = std::move(dispatcher_future_);
-
-                                dispatchers_[its_dispatcher->get_id()] = its_dispatcher;
-                                increment_active_threads();
-                            } else {
-                                VSOMEIP_INFO << "Won't start new dispatcher "
-                                                "thread as Client="
-                                             << std::hex << get_client() << " is shutting down";
-                            }
-                        } else {
-                            VSOMEIP_ERROR << "Maximum number of dispatchers exceeded. Configuration: "
-                                          << " Max dispatchers: " << std::dec << max_dispatchers_ << " Max dispatch time: " << std::dec
-                                          << max_dispatch_time_;
-                        }
-                        dispatcher_mutex_.unlock();
-                        break;
-                    } else {
-                        std::this_thread::yield();
-                    }
-                }
-            }
         }
     });
     if (client_side_logging_
@@ -1988,86 +1725,14 @@ void application_impl::invoke_handler(std::shared_ptr<sync_handler>& _handler) {
                      << "type=" << static_cast<std::uint32_t>(its_sync_handler->handler_type_) << " thread=" << std::hex << its_id;
     }
 
-    while (is_dispatching_) {
-        if (dispatcher_mutex_.try_lock()) {
-            running_dispatchers_.insert(its_id);
-            dispatcher_mutex_.unlock();
-            break;
-        }
-        std::this_thread::yield();
-    }
-
-    if (is_dispatching_) {
-        try {
-            _handler->handler_();
-        } catch (const std::exception& e) {
-            VSOMEIP_ERROR << "application_impl::invoke_handler caught exception: " << e.what();
-            print_blocking_call(its_sync_handler);
-        }
+    try {
+        _handler->handler_();
+    } catch (const std::exception& e) {
+        VSOMEIP_ERROR << "application_impl::invoke_handler caught exception: " << e.what();
+        print_blocking_call(its_sync_handler);
     }
 
     its_dispatcher_timer.cancel();
-
-    while (is_dispatching_) {
-        if (dispatcher_mutex_.try_lock()) {
-            running_dispatchers_.erase(its_id);
-            dispatcher_mutex_.unlock();
-            return;
-        }
-        std::this_thread::yield();
-    }
-}
-
-bool application_impl::has_active_dispatcher() {
-    while (is_dispatching_) {
-        if (dispatcher_mutex_.try_lock()) {
-            for (const auto& d : dispatchers_) {
-                if (running_dispatchers_.find(d.first) == running_dispatchers_.end()
-                    && elapsed_dispatchers_.find(d.first) == elapsed_dispatchers_.end()) {
-                    dispatcher_mutex_.unlock();
-                    return true;
-                }
-            }
-            dispatcher_mutex_.unlock();
-            return false;
-        }
-        std::this_thread::yield();
-    }
-    return false;
-}
-
-bool application_impl::is_active_dispatcher(const std::thread::id& _id) const {
-    while (is_dispatching_) {
-        if (dispatcher_mutex_.try_lock()) {
-            for (const auto& d : dispatchers_) {
-                if (d.first != _id && running_dispatchers_.find(d.first) == running_dispatchers_.end()
-                    && elapsed_dispatchers_.find(d.first) == elapsed_dispatchers_.end()) {
-                    dispatcher_mutex_.unlock();
-                    return false;
-                }
-            }
-            dispatcher_mutex_.unlock();
-            return true;
-        }
-        std::this_thread::yield();
-    }
-    return false;
-}
-
-void application_impl::remove_elapsed_dispatchers() {
-    if (is_dispatching_) {
-        std::scoped_lock its_lock{dispatcher_mutex_};
-        for (auto id : elapsed_dispatchers_) {
-            if (auto its_dispatcher = dispatchers_.find(id); its_dispatcher->second->joinable()) {
-                dispatchers_control_.erase(id);
-                its_dispatcher->second->join();
-                decrement_active_threads();
-            }
-
-            dispatchers_.erase(id);
-        }
-        elapsed_dispatchers_.clear();
-    }
 }
 
 void application_impl::clear_all_handler() {
@@ -2121,40 +1786,14 @@ void application_impl::shutdown() {
     {
         std::scoped_lock its_handler_lock{handlers_mutex_};
         is_dispatching_ = false;
-        dispatcher_condition_.notify_all();
     }
 
-    try {
-        std::scoped_lock its_lock{dispatcher_mutex_};
-        for (const auto& its_dispatcher : dispatchers_) {
-            if (its_dispatcher.second->get_id() != stop_caller_id_) {
-                if (its_dispatcher.second->joinable()) {
-                    dispatchers_control_.erase(its_dispatcher.second->get_id());
-                    its_dispatcher.second->join();
-                    decrement_active_threads();
-                }
-            } else {
-                // If the caller of stop() is one of our dispatchers
-                // it can happen the shutdown mechanism will block
-                // as that thread probably can't be joined. The reason
-                // is the caller of stop() probably wants to join the
-                // thread once call start (which got to the IO-Thread)
-                // and which is expected to return after stop() has been
-                // called.
-                // Therefore detach this thread instead of joining because
-                // after it will return to "main_dispatch" it will be
-                // properly shutdown anyways because "is_dispatching_"
-                // was set to "false" here.
-                its_dispatcher.second->detach();
-            }
-        }
-        availability_handlers_.clear();
-        running_dispatchers_.clear();
-        elapsed_dispatchers_.clear();
-        dispatchers_.clear();
-    } catch (const std::exception& e) {
-        VSOMEIP_ERROR << "application_impl::" << __func__ << ": stopping dispatchers, "
-                      << " catched exception: " << e.what();
+    // Wait for a handler that is running right now; queued ones are skipped.
+    {
+        std::promise<void> its_idle;
+        auto its_idle_future = its_idle.get_future();
+        boost::asio::post(dispatch_strand_, [&its_idle] { its_idle.set_value(); });
+        its_idle_future.wait();
     }
 
     try {
@@ -2162,33 +1801,6 @@ void application_impl::shutdown() {
             routing_->stop();
     } catch (const std::exception& e) {
         VSOMEIP_ERROR << "application_impl::" << __func__ << ": stopping routing, "
-                      << " catched exception: " << e.what();
-    }
-
-    try {
-        while (get_active_threads() > 0) {
-            auto its_dispatcher_control_ = dispatchers_control_.begin();
-
-            if (its_dispatcher_control_ != dispatchers_control_.end()) {
-                if (its_dispatcher_control_->second.wait_for(std::chrono::seconds(max_detached_thread_wait_time))
-                    == std::future_status::timeout) {
-
-                    decrement_active_threads();
-                    VSOMEIP_WARNING << "Detached thread with id: " << std::hex << its_dispatcher_control_->first << " still running; "
-                                    << "Ignoring it and proceeding with application shutdown; "
-                                    << "Number of threads still active : " << get_active_threads();
-                    dispatchers_control_.erase(its_dispatcher_control_);
-
-                } else {
-                    decrement_active_threads();
-                    VSOMEIP_INFO << "Detached thread with id: " << std::hex << its_dispatcher_control_->first << " exited successfully"
-                                 << "; Number of threads still active : " << get_active_threads();
-                    dispatchers_control_.erase(its_dispatcher_control_);
-                }
-            }
-        }
-    } catch (const std::exception& e) {
-        VSOMEIP_ERROR << "application_impl::" << __func__ << ": waiting for detached threads to finish execution, "
                       << " catched exception: " << e.what();
     }
 
@@ -2911,30 +2523,18 @@ void application_impl::register_message_handler_ext(service_t _service, instance
     }
 }
 
-void application_impl::increment_active_threads() {
-    dispatcher_counter_++;
-    VSOMEIP_DEBUG << "Thread created. Number of active threads for " << name_ << " : " << get_active_threads();
-}
-
-void application_impl::decrement_active_threads() {
-    dispatcher_counter_--;
-    VSOMEIP_DEBUG << "Thread destroyed. Number of active threads for " << name_ << " : " << get_active_threads();
-}
-
-std::uint16_t application_impl::get_active_threads() const {
-    return dispatcher_counter_;
-}
-
 void application_impl::start_nonblocking() {
     {
         std::scoped_lock its_lock{start_stop_mutex_};
         stopped_ = false;
         stopped_called_ = false;
-        start_caller_id_ = std::this_thread::get_id();
     }
     {
-        std::scoped_lock its_lock_inner{dispatcher_mutex_};
+        std::scoped_lock its_handlers_lock{handlers_mutex_};
         is_dispatching_ = true;
+        if (!handlers_.empty()) {
+            notify_dispatch();
+        }
     }
 
     if (routing_)
@@ -2952,7 +2552,7 @@ void application_impl::stop_nonblocking() {
         stopped_called_ = true;
     }
     {
-        std::scoped_lock its_lock{dispatcher_mutex_};
+        std::scoped_lock its_handlers_lock{handlers_mutex_};
         is_dispatching_ = false;
     }
 
@@ -2961,32 +2561,31 @@ void application_impl::stop_nonblocking() {
 }
 
 void application_impl::notify_dispatch() {
-    if (external_io_) {
-        boost::asio::post(io_, [self = shared_from_this()]() {
-            self->drain_dispatched_handlers();
-        });
-    } else {
-        dispatcher_condition_.notify_one();
+    if (!is_dispatching_ || drain_scheduled_) {
+        return;
     }
+    drain_scheduled_ = true;
+    // Weak: the io_context may be owned by this application, and a drain that never runs must not keep it alive.
+    boost::asio::post(dispatch_strand_, [weak_self = weak_from_this()] {
+        if (auto self = weak_self.lock()) {
+            self->drain_dispatched_handlers();
+        }
+    });
 }
 
 void application_impl::drain_dispatched_handlers() {
-    if (!is_dispatching_)
-        return;
-
     std::unique_lock<std::mutex> its_lock(handlers_mutex_);
-    while (is_dispatching_) {
-        auto its_handler = get_next_handler();
-        if (!its_handler)
-            break;
+    while (is_dispatching_ && !handlers_.empty()) {
+        auto its_handler = std::move(handlers_.front());
+        handlers_.pop_front();
 
         its_lock.unlock();
         if (its_handler->handler_) {
-            its_handler->handler_();
+            invoke_handler(its_handler);
         }
         its_lock.lock();
-        reschedule_availability_handler(its_handler);
     }
+    drain_scheduled_ = false;
 }
 
 } // namespace vsomeip_v3
