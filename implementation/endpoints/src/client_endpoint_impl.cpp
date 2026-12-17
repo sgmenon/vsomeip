@@ -34,8 +34,9 @@ client_endpoint_impl<Protocol>::client_endpoint_impl(const std::shared_ptr<endpo
                                                      const std::shared_ptr<configuration>& _configuration) :
     endpoint_impl<Protocol>(_endpoint_host, _routing_host, _io, _configuration), remote_{_remote}, flush_timer_{_io}, connect_timer_{_io},
     connect_timeout_{VSOMEIP_DEFAULT_CONNECT_TIMEOUT}, state_{cei_state_e::CLOSED}, reconnect_counter_{0}, connecting_timer_{_io},
-    connecting_timeout_{VSOMEIP_DEFAULT_CONNECTING_TIMEOUT}, train_{std::make_shared<train>()}, dispatch_timer_{_io},
-    has_last_departure_{false}, queue_size_{0}, was_not_connected_{false}, is_sending_{false}, strand_(_io) {
+    connecting_timeout_{VSOMEIP_DEFAULT_CONNECTING_TIMEOUT}, npdu_enabled_{true}, train_{std::make_shared<train>()}, dispatch_timer_{_io},
+    has_last_departure_{false}, queue_size_{0}, published_queue_entries_{0}, published_queue_bytes_{0}, reserved_bytes_{0},
+    was_not_connected_{false}, is_sending_{false}, strand_(_io) {
     this->local_ = _local;
     recreate_socket();
 }
@@ -118,23 +119,18 @@ void client_endpoint_impl<Protocol>::prepare_stop(const endpoint::prepare_stop_h
 
 template<typename Protocol>
 void client_endpoint_impl<Protocol>::stop(bool _due_to_error) {
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        endpoint_impl<Protocol>::sending_blocked_ = true;
-        // delete unsent messages
-        fail_queue_completions(queue_);
-        queue_.clear();
-        queue_size_ = 0;
-    }
+    endpoint_impl<Protocol>::sending_blocked_ = true;
     {
         std::lock_guard<std::mutex> its_lock(connect_timer_mutex_);
         connect_timer_.cancel();
     }
     connect_timeout_ = VSOMEIP_DEFAULT_CONNECT_TIMEOUT;
 
-    // bind to strand as stop() might be called from different thread
-    boost::asio::dispatch(strand_,
-                          std::bind(&client_endpoint_impl::shutdown_and_close_socket, this->shared_from_this(), false, _due_to_error));
+    boost::asio::dispatch(strand_, [self = this->shared_from_this(), _due_to_error] {
+        // delete unsent messages
+        self->clear_queue();
+        self->shutdown_and_close_socket(false, _due_to_error);
+    });
 }
 
 template<typename Protocol>
@@ -175,22 +171,78 @@ bool client_endpoint_impl<Protocol>::send(const buffer_sequence_ptr_t& _sequence
         return false;
     }
 
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-    bool must_depart(false);
-    auto its_now(std::chrono::steady_clock::now());
-    const uint32_t _size = static_cast<uint32_t>(_sequence->size());
+    const auto its_now(std::chrono::steady_clock::now());
+    const uint32_t its_size = static_cast<uint32_t>(_sequence->size());
 
-    if (endpoint_impl<Protocol>::sending_blocked_ || !check_queue_limit(_sequence, _size)) {
+    if (endpoint_impl<Protocol>::sending_blocked_) {
         return false;
     }
 
-    if (!check_message_size(_size)) {
-        // TODO(tech-debt): SOME/IP-TP splitter still needs contiguous pointer arithmetic.
-        // Open: segment multi-buffer sequences without flatten().
-        auto flat = _sequence->flatten();
-        const uint8_t* _data = flat->data();
-        return segment_message(_data, _size) == endpoint_impl<Protocol>::cms_ret_e::MSG_WAS_SPLIT;
+    if (!check_message_size(its_size)) {
+        std::uint16_t its_max_segment_length(0);
+        std::uint32_t its_separation_time(0);
+        if (!get_segmentation_parameters(_sequence, its_max_segment_length, its_separation_time)) {
+            VSOMEIP_ERROR << "cei::send: Dropping to big message (" << std::dec << its_size
+                          << " Bytes). Maximum allowed message size is: " << endpoint_impl<Protocol>::max_message_size_ << " Bytes.";
+            return false;
+        }
+        if (!reserve_queue_space(_sequence, its_size)) {
+            return false;
+        }
+        boost::asio::dispatch(strand_, [self = this->shared_from_this(), _sequence, its_size, its_max_segment_length, its_separation_time] {
+            if (self->sending_blocked_) {
+                _sequence->complete(false);
+            } else {
+                // TODO(tech-debt): SOME/IP-TP splitter still needs contiguous pointer arithmetic.
+                // Open: segment multi-buffer sequences without flatten().
+                auto flat = _sequence->flatten();
+                self->send_segments(tp::tp::tp_split_message(flat->data(), its_size, its_max_segment_length), its_separation_time);
+            }
+            self->publish_queue_state();
+            self->release_reservation(its_size);
+        });
+        return true;
     }
+
+    if (!reserve_queue_space(_sequence, its_size)) {
+        return false;
+    }
+    boost::asio::dispatch(strand_, [self = this->shared_from_this(), _sequence, its_size, its_now] {
+        if (self->sending_blocked_) {
+            _sequence->complete(false);
+        } else if (self->npdu_enabled_) {
+            self->board_train(_sequence, its_size, its_now);
+        } else {
+            self->enqueue(_sequence);
+        }
+        self->publish_queue_state();
+        self->release_reservation(its_size);
+    });
+    return true;
+}
+
+template<typename Protocol>
+void client_endpoint_impl<Protocol>::enqueue(const buffer_sequence_ptr_t& _sequence) {
+
+    // Fan-out shares one sequence across endpoints, and send_queued() may prepend to the
+    // queued one (magic cookies), so queue a private sequence referencing the same buffers.
+    auto its_sequence = std::make_shared<buffer_sequence>();
+    its_sequence->append_sequence(*_sequence);
+    queue_size_ += its_sequence->size();
+    queue_.emplace_back(std::move(its_sequence), 0);
+
+    if (!is_sending_) {
+        is_sending_ = true;
+        auto its_entry = get_front();
+        send_queued(its_entry);
+    }
+}
+
+template<typename Protocol>
+void client_endpoint_impl<Protocol>::board_train(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size,
+                                                 std::chrono::steady_clock::time_point _now) {
+    const auto its_now(_now);
+    bool must_depart(false);
 
     // STEP 1: Cancel dispatch timer
     cancel_dispatch_timer();
@@ -268,8 +320,6 @@ bool client_endpoint_impl<Protocol>::send(const buffer_sequence_ptr_t& _sequence
 
     // STEP 10: restart dispatch timer with next departure time
     start_dispatch_timer(its_now);
-
-    return true;
 }
 
 template<typename Protocol>
@@ -319,7 +369,7 @@ void client_endpoint_impl<Protocol>::send_segments(const tp::tp_split_messages_t
         auto its_entry = get_front();
         if (its_entry.first) {
             is_sending_ = true;
-            boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::send_queued, this->shared_from_this(), its_entry));
+            boost::asio::dispatch(strand_, [self = this->shared_from_this(), its_entry]() mutable { self->send_queued(its_entry); });
         }
     }
 }
@@ -349,8 +399,6 @@ bool client_endpoint_impl<Protocol>::flush() {
 
     bool has_queued(true);
     bool is_current_train(true);
-
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
 
     std::shared_ptr<train> its_train(train_);
     if (!dispatched_trains_.empty()) {
@@ -386,6 +434,7 @@ bool client_endpoint_impl<Protocol>::flush() {
         start_dispatch_timer(its_now);
     }
 
+    publish_queue_state();
     return has_queued;
 }
 
@@ -432,17 +481,15 @@ void client_endpoint_impl<Protocol>::connect_cbk(boost::system::error_code const
             }
             connect_timeout_ = VSOMEIP_DEFAULT_CONNECT_TIMEOUT; // TODO: use config variable
             reconnect_counter_ = 0;
-            {
-                std::scoped_lock its_lock(mutex_);
-                if (was_not_connected_) {
-                    was_not_connected_ = false;
-                    auto its_entry = get_front();
-                    if (its_entry.first) {
-                        is_sending_ = true;
-                        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::send_queued, this->shared_from_this(), its_entry));
-                        VSOMEIP_WARNING << __func__ << ": resume sending to: " << get_remote_information() << " endpoint > " << this
-                                        << " socket state > " << to_string(state_.load());
-                    }
+            if (was_not_connected_) {
+                was_not_connected_ = false;
+                auto its_entry = get_front();
+                if (its_entry.first) {
+                    is_sending_ = true;
+                    boost::asio::dispatch(strand_,
+                                          [self = this->shared_from_this(), its_entry]() mutable { self->send_queued(its_entry); });
+                    VSOMEIP_WARNING << __func__ << ": resume sending to: " << get_remote_information() << " endpoint > " << this
+                                    << " socket state > " << to_string(state_.load());
                 }
             }
             if (state_ != cei_state_e::ESTABLISHED) {
@@ -492,8 +539,7 @@ template<typename Protocol>
 void client_endpoint_impl<Protocol>::wait_connect_cbk(boost::system::error_code const& _error) {
 
     if (!_error && !client_endpoint_impl<Protocol>::sending_blocked_) {
-        auto self = this->shared_from_this();
-        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+        boost::asio::dispatch(strand_, [self = this->shared_from_this()] { self->connect(); });
     }
 }
 
@@ -520,11 +566,11 @@ void client_endpoint_impl<Protocol>::send_cbk(boost::system::error_code const& _
     (void)_bytes;
 
     if (!_error) {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
         if (queue_.size() > 0) {
             auto its_sequence = queue_.front().first;
             queue_size_ -= its_sequence->size();
             queue_.pop_front();
+            publish_queue_state();
             if (its_sequence) {
                 its_sequence->complete(true);
             }
@@ -559,38 +605,32 @@ void client_endpoint_impl<Protocol>::send_cbk(boost::system::error_code const& _
             return;
         }
 
-        bool stopping(false);
-        {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            stopping = endpoint_impl<Protocol>::sending_blocked_;
-            if (stopping) {
-                fail_queue_completions(queue_);
-                queue_.clear();
-                queue_size_ = 0;
-            } else {
-                service_t its_service(0);
-                method_t its_method(0);
-                client_t its_client(0);
-                session_t its_session(0);
-                if (_sent_msg && _sent_msg->size() > VSOMEIP_SESSION_POS_MAX) {
-                    _sent_msg->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
-                    _sent_msg->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
-                    _sent_msg->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
-                    _sent_msg->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
-                }
-                VSOMEIP_WARNING << "cei::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value() << ") "
-                                << get_remote_information() << " " << std::dec << queue_.size() << " " << std::dec << queue_size_ << " ("
-                                << std::hex << std::setfill('0') << std::setw(4) << its_client << "): [" << std::setw(4) << its_service
-                                << "." << std::setw(4) << its_method << "." << std::setw(4) << its_session << "]"
-                                << " endpoint > " << this << " socket state > " << to_string(state_.load());
+        const bool stopping = endpoint_impl<Protocol>::sending_blocked_;
+        if (stopping) {
+            clear_queue();
+        } else {
+            service_t its_service(0);
+            method_t its_method(0);
+            client_t its_client(0);
+            session_t its_session(0);
+            if (_sent_msg && _sent_msg->size() > VSOMEIP_SESSION_POS_MAX) {
+                _sent_msg->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
+                _sent_msg->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
+                _sent_msg->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
+                _sent_msg->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
             }
+            VSOMEIP_WARNING << "cei::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value() << ") "
+                            << get_remote_information() << " " << std::dec << queue_.size() << " " << std::dec << queue_size_ << " ("
+                            << std::hex << std::setfill('0') << std::setw(4) << its_client << "): [" << std::setw(4) << its_service << "."
+                            << std::setw(4) << its_method << "." << std::setw(4) << its_session << "]"
+                            << " endpoint > " << this << " socket state > " << to_string(state_.load());
         }
         if (!stopping) {
             print_status();
         }
         was_not_connected_ = true;
         shutdown_and_close_socket(true, true);
-        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+        boost::asio::dispatch(strand_, [self = this->shared_from_this()] { self->connect(); });
     } else if (_error == boost::asio::error::not_connected || _error == boost::asio::error::bad_descriptor
                || _error == boost::asio::error::no_permission || _error == boost::asio::error::not_socket) {
 
@@ -605,26 +645,18 @@ void client_endpoint_impl<Protocol>::send_cbk(boost::system::error_code const& _
         }
 
         if (_error == boost::asio::error::no_permission) {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            fail_queue_completions(queue_);
-            queue_.clear();
-            queue_size_ = 0;
+            clear_queue();
         }
         was_not_connected_ = true;
         shutdown_and_close_socket(true, true);
-        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+        boost::asio::dispatch(strand_, [self = this->shared_from_this()] { self->connect(); });
     } else if (_error == boost::asio::error::operation_aborted) {
 
         VSOMEIP_WARNING << "cei::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value()
                         << "), remote: " << get_remote_information() << ", endpoint > " << this << " socket state > "
                         << to_string(state_.load());
 
-        {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            fail_queue_completions(queue_);
-            queue_.clear();
-            queue_size_ = 0;
-        }
+        clear_queue();
 
         if (!ensure_connected(_error)) {
             return;
@@ -651,7 +683,6 @@ void client_endpoint_impl<Protocol>::send_cbk(boost::system::error_code const& _
         print_status();
     }
 
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
     was_not_connected_ = true;
     is_sending_ = false;
 }
@@ -791,7 +822,7 @@ void client_endpoint_impl<Protocol>::start_connect_timer() {
     std::lock_guard<std::mutex> its_lock(connect_timer_mutex_);
     connect_timer_.expires_after(std::chrono::milliseconds(connect_timeout_));
     connect_timer_.async_wait(
-            std::bind(&client_endpoint_impl<Protocol>::wait_connect_cbk, this->shared_from_this(), std::placeholders::_1));
+            strand_.wrap([self = this->shared_from_this()](const boost::system::error_code& _error) { self->wait_connect_cbk(_error); }));
 }
 
 template<typename Protocol>
@@ -799,8 +830,8 @@ void client_endpoint_impl<Protocol>::start_connecting_timer() {
 
     std::lock_guard<std::mutex> its_lock(connecting_timer_mutex_);
     connecting_timer_.expires_after(std::chrono::milliseconds(connecting_timeout_));
-    connecting_timer_.async_wait(
-            std::bind(&client_endpoint_impl<Protocol>::wait_connecting_cbk, this->shared_from_this(), std::placeholders::_1));
+    connecting_timer_.async_wait(strand_.wrap(
+            [self = this->shared_from_this()](const boost::system::error_code& _error) { self->wait_connecting_cbk(_error); }));
 }
 
 template<typename Protocol>
@@ -809,58 +840,75 @@ bool client_endpoint_impl<Protocol>::check_message_size(std::uint32_t _size) con
 }
 
 template<typename Protocol>
-typename endpoint_impl<Protocol>::cms_ret_e client_endpoint_impl<Protocol>::segment_message(const std::uint8_t* const _data,
-                                                                                            std::uint32_t _size) {
+bool client_endpoint_impl<Protocol>::get_segmentation_parameters(const buffer_sequence_ptr_t& _sequence, std::uint16_t& _max_segment_length,
+                                                                 std::uint32_t& _separation_time) {
 
-    if (endpoint_impl<Protocol>::is_supporting_someip_tp_ && _data != nullptr) {
-        const service_t its_service = bithelper::read_uint16_be(&_data[VSOMEIP_SERVICE_POS_MIN]);
-        const method_t its_method = bithelper::read_uint16_be(&_data[VSOMEIP_METHOD_POS_MIN]);
-        instance_t its_instance = this->get_instance(its_service);
-
-        if (its_instance != ANY_INSTANCE) {
-            if (tp_segmentation_enabled(its_service, its_instance, its_method)) {
-                std::uint16_t its_max_segment_length;
-                std::uint32_t its_separation_time;
-                this->configuration_->get_tp_configuration(its_service, its_instance, its_method, true, its_max_segment_length,
-                                                           its_separation_time);
-                send_segments(tp::tp::tp_split_message(_data, _size, its_max_segment_length), its_separation_time);
-                return endpoint_impl<Protocol>::cms_ret_e::MSG_WAS_SPLIT;
-            }
-        }
+    if (!endpoint_impl<Protocol>::is_supporting_someip_tp_ || !_sequence || _sequence->size() < VSOMEIP_FULL_HEADER_SIZE) {
+        return false;
     }
-    VSOMEIP_ERROR << "cei::segment_message: Dropping to big message (" << std::dec << _size
-                  << " Bytes). Maximum allowed message size is: " << endpoint_impl<Protocol>::max_message_size_ << " Bytes.";
-    return endpoint_impl<Protocol>::cms_ret_e::MSG_TOO_BIG;
+    service_t its_service(0);
+    method_t its_method(0);
+    _sequence->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
+    _sequence->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
+    const instance_t its_instance = this->get_instance(its_service);
+    if (its_instance == ANY_INSTANCE || !tp_segmentation_enabled(its_service, its_instance, its_method)) {
+        return false;
+    }
+    this->configuration_->get_tp_configuration(its_service, its_instance, its_method, true, _max_segment_length, _separation_time);
+    return true;
 }
 
 template<typename Protocol>
-bool client_endpoint_impl<Protocol>::check_queue_limit(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size) const {
+bool client_endpoint_impl<Protocol>::reserve_queue_space(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size) {
 
-    if (endpoint_impl<Protocol>::queue_limit_ == QUEUE_SIZE_UNLIMITED) {
-        return true;
-    }
-    // Account for both the flushed output queue and the batching stage still waiting to be flushed.
-    const std::size_t its_pending_train_size = get_pending_train_size();
-    if (const std::size_t its_used_size = queue_size_ + its_pending_train_size;
-        its_used_size + _size > endpoint_impl<Protocol>::queue_limit_ || its_used_size + _size < _size) { // overflow protection
-        service_t its_service(0);
-        method_t its_method(0);
-        client_t its_client(0);
-        session_t its_session(0);
-        if (_sequence && _size >= VSOMEIP_FULL_HEADER_SIZE) {
-            _sequence->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
-            _sequence->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
-            _sequence->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
-            _sequence->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
+    const auto its_limit = endpoint_impl<Protocol>::queue_limit_;
+    std::size_t its_reserved = reserved_bytes_.load();
+    while (true) {
+        // published_queue_bytes_ covers queue_ and the batching stage; reserved_bytes_
+        // covers sends accepted here that the strand has not yet absorbed.
+        const std::size_t its_used_size = published_queue_bytes_.load() + its_reserved;
+        if (its_limit != QUEUE_SIZE_UNLIMITED
+            && (its_used_size + _size > its_limit || its_used_size + _size < _size)) { // overflow protection
+            service_t its_service(0);
+            method_t its_method(0);
+            client_t its_client(0);
+            session_t its_session(0);
+            if (_sequence && _size >= VSOMEIP_FULL_HEADER_SIZE) {
+                _sequence->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
+                _sequence->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
+                _sequence->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
+                _sequence->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
+            }
+            VSOMEIP_ERROR << "cei::check_queue_limit: queue size limit (" << std::dec << its_limit << ") reached. Dropping message ("
+                          << std::hex << std::setfill('0') << std::setw(4) << its_client << "): [" << std::setw(4) << its_service << "."
+                          << std::setw(4) << its_method << "." << std::setw(4) << its_session << "] "
+                          << "queue_size: " << std::dec << published_queue_bytes_.load() << " reserved: " << its_reserved
+                          << " data size: " << _size;
+            return false;
         }
-        VSOMEIP_ERROR << "cei::check_queue_limit: queue size limit (" << std::dec << endpoint_impl<Protocol>::queue_limit_
-                      << ") reached. Dropping message (" << std::hex << std::setfill('0') << std::setw(4) << its_client << "): ["
-                      << std::setw(4) << its_service << "." << std::setw(4) << its_method << "." << std::setw(4) << its_session << "] "
-                      << "queue_size: " << std::dec << queue_size_ << " pending_train_size: " << its_pending_train_size
-                      << " data size: " << _size;
-        return false;
+        if (reserved_bytes_.compare_exchange_weak(its_reserved, its_reserved + _size)) {
+            return true;
+        }
     }
-    return true;
+}
+
+template<typename Protocol>
+void client_endpoint_impl<Protocol>::release_reservation(std::uint32_t _size) {
+    reserved_bytes_.fetch_sub(_size);
+}
+
+template<typename Protocol>
+void client_endpoint_impl<Protocol>::publish_queue_state() {
+    published_queue_entries_ = queue_.size();
+    published_queue_bytes_ = queue_size_ + get_pending_train_size();
+}
+
+template<typename Protocol>
+void client_endpoint_impl<Protocol>::clear_queue() {
+    fail_queue_completions(queue_);
+    queue_.clear();
+    queue_size_ = 0;
+    publish_queue_state();
 }
 
 template<typename Protocol>
@@ -887,7 +935,7 @@ void client_endpoint_impl<Protocol>::queue_train(const std::shared_ptr<train>& _
         auto its_entry = get_front();
         if (its_entry.first) {
             is_sending_ = true;
-            boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::send_queued, this->shared_from_this(), its_entry));
+            boost::asio::dispatch(strand_, [self = this->shared_from_this(), its_entry]() mutable { self->send_queued(its_entry); });
         }
     }
 }
@@ -895,8 +943,7 @@ void client_endpoint_impl<Protocol>::queue_train(const std::shared_ptr<train>& _
 template<typename Protocol>
 size_t client_endpoint_impl<Protocol>::get_queue_size() const {
 
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-    return queue_size_ + get_pending_train_size();
+    return published_queue_bytes_ + reserved_bytes_;
 }
 
 template<typename Protocol>
@@ -927,7 +974,8 @@ void client_endpoint_impl<Protocol>::start_dispatch_timer(const std::chrono::ste
 #else
     dispatch_timer_.expires_after(std::chrono::duration_cast<std::chrono::steady_clock::duration>(its_offset));
 #endif
-    dispatch_timer_.async_wait(std::bind(&client_endpoint_impl<Protocol>::flush_cbk, this->shared_from_this(), std::placeholders::_1));
+    dispatch_timer_.async_wait(
+            strand_.wrap([self = this->shared_from_this()](const boost::system::error_code& _error) { self->flush_cbk(_error); }));
 }
 
 template<typename Protocol>

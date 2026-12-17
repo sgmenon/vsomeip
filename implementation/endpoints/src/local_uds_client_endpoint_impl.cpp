@@ -6,7 +6,9 @@
 #include <atomic>
 #include <iomanip>
 #include <sstream>
+#include <thread>
 
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/write.hpp>
 
 #include <vsomeip/defines.hpp>
@@ -41,42 +43,34 @@ bool local_uds_client_endpoint_impl::is_local() const {
 }
 
 void local_uds_client_endpoint_impl::restart(bool _force) {
-    if (!_force && state_ == cei_state_e::CONNECTING) {
-        return;
-    }
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        sending_blocked_ = false;
-        fail_queue_completions(queue_);
-        queue_.clear();
-        queue_size_ = 0;
-        is_sending_ = false;
-    }
-    {
-        std::lock_guard<std::mutex> its_lock(socket_mutex_);
-        shutdown_and_close_socket_unlocked(true);
-    }
-    state_ = cei_state_e::CONNECTING;
-    was_not_connected_ = true;
-    reconnect_counter_ = 0;
-    start_connect_timer();
+    auto self = std::dynamic_pointer_cast<local_uds_client_endpoint_impl>(shared_from_this());
+    boost::asio::dispatch(strand_, [self, _force] {
+        if (!_force && self->state_ == cei_state_e::CONNECTING) {
+            return;
+        }
+        self->sending_blocked_ = false;
+        self->clear_queue();
+        self->is_sending_ = false;
+        {
+            std::lock_guard<std::mutex> its_lock(self->socket_mutex_);
+            self->shutdown_and_close_socket_unlocked(true);
+        }
+        self->state_ = cei_state_e::CONNECTING;
+        self->was_not_connected_ = true;
+        self->reconnect_counter_ = 0;
+        self->start_connect_timer();
+    });
 }
 
 void local_uds_client_endpoint_impl::start() {
     if (state_ == cei_state_e::CLOSED) {
-        {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            sending_blocked_ = false;
-        }
+        sending_blocked_ = false;
         connect();
     }
 }
 
 void local_uds_client_endpoint_impl::stop(bool _due_to_error) {
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        sending_blocked_ = true;
-    }
+    sending_blocked_ = true;
     {
         std::lock_guard<std::mutex> its_lock(connect_timer_mutex_);
         connect_timer_.cancel();
@@ -93,9 +87,7 @@ void local_uds_client_endpoint_impl::stop(bool _due_to_error) {
 
         std::size_t queue_size(0);
         while (times_slept <= LOCAL_UDS_WAIT_SEND_QUEUE_ON_STOP) {
-            mutex_.lock();
-            queue_size = queue_.size();
-            mutex_.unlock();
+            queue_size = get_queue_size();
             if (queue_size == 0 || _due_to_error) {
                 break;
             } else {
@@ -166,7 +158,7 @@ void local_uds_client_endpoint_impl::connect() {
     if (operations_cancelled != 0) {
         // call connect_cbk asynchronously
         try {
-            boost::asio::post(strand_, std::bind(&client_endpoint_impl::connect_cbk, shared_from_this(), its_connect_error));
+            boost::asio::post(strand_, [self = shared_from_this(), its_connect_error] { self->connect_cbk(its_connect_error); });
         } catch (const std::exception& e) {
             VSOMEIP_ERROR << "local_client_endpoint_impl::connect: " << e.what();
         }
@@ -176,10 +168,10 @@ void local_uds_client_endpoint_impl::connect() {
 void local_uds_client_endpoint_impl::receive() {
     std::lock_guard<std::mutex> its_lock(socket_mutex_);
     if (socket_->is_open()) {
-        socket_->async_receive(boost::asio::buffer(recv_buffer_),
-                               strand_.wrap(std::bind(&local_uds_client_endpoint_impl::receive_cbk,
-                                                      std::dynamic_pointer_cast<local_uds_client_endpoint_impl>(shared_from_this()),
-                                                      std::placeholders::_1, std::placeholders::_2)));
+        socket_->async_receive(
+                boost::asio::buffer(recv_buffer_),
+                strand_.wrap([self = std::dynamic_pointer_cast<local_uds_client_endpoint_impl>(shared_from_this())](
+                                     const boost::system::error_code& _error, std::size_t _bytes) { self->receive_cbk(_error, _bytes); }));
     }
 }
 
@@ -190,27 +182,24 @@ bool local_uds_client_endpoint_impl::send(const buffer_sequence_ptr_t& _sequence
         return false;
     }
 
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-    const uint32_t _size = static_cast<uint32_t>(_sequence->size());
+    const uint32_t its_size = static_cast<uint32_t>(_sequence->size());
 
-    if (endpoint_impl::sending_blocked_ || !check_queue_limit(_sequence, _size)) {
+    if (endpoint_impl::sending_blocked_ || !check_message_size(its_size) || !reserve_queue_space(_sequence, its_size)) {
         return false;
     }
-    if (!check_message_size(_size)) {
-        return false;
-    }
-    if (!check_packetizer_space(_size)) {
-        return false;
-    }
-#if 0
-    std::stringstream msg;
-    msg << "lce::send size=" << _size;
-    VSOMEIP_INFO << msg.str();
-#endif
-    queue_train_buffer(_size);
-    train_->sequence_->append_sequence(*_sequence);
-    queue_train(train_);
-    train_->sequence_ = std::make_shared<buffer_sequence>();
+    auto self = std::dynamic_pointer_cast<local_uds_client_endpoint_impl>(shared_from_this());
+    boost::asio::dispatch(strand_, [self, _sequence, its_size] {
+        if (!self->check_packetizer_space(its_size)) {
+            _sequence->complete(false);
+        } else {
+            self->queue_train_buffer(its_size);
+            self->train_->sequence_->append_sequence(*_sequence);
+            self->queue_train(self->train_);
+            self->train_->sequence_ = std::make_shared<buffer_sequence>();
+        }
+        self->publish_queue_state();
+        self->release_reservation(its_size);
+    });
     return true;
 }
 
@@ -264,11 +253,8 @@ void local_uds_client_endpoint_impl::receive_cbk(boost::system::error_code const
             // endpoint was stopped
             return;
         } else if (_error == boost::asio::error::eof || _error == boost::asio::error::connection_reset) {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
             sending_blocked_ = false;
-            fail_queue_completions(queue_);
-            queue_.clear();
-            queue_size_ = 0;
+            clear_queue();
         } else if (_error == boost::asio::error::bad_descriptor) {
             restart(true);
             return;
@@ -316,14 +302,8 @@ std::uint16_t local_uds_client_endpoint_impl::get_remote_port() const {
 void local_uds_client_endpoint_impl::print_status() {
 
     std::string its_path = remote_.path();
-    std::size_t its_data_size(0);
-    std::size_t its_queue_size(0);
-
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        its_queue_size = queue_.size();
-        its_data_size = queue_size_;
-    }
+    const std::size_t its_queue_size(published_queue_entries_);
+    const std::size_t its_data_size(published_queue_bytes_);
 
     VSOMEIP_INFO << "status lce: " << its_path << " queue: " << its_queue_size << " data: " << its_data_size;
 }

@@ -2839,6 +2839,31 @@ void configuration_impl::get_configured_timing_responses(service_t _service, con
     *_max_retention_time = npdu_default_max_retention_resp_;
 }
 
+bool configuration_impl::has_npdu_timing_requests(const std::string& _ip_target, std::uint16_t _port_target) const {
+
+    if (npdu_default_debounce_requ_.count() != 0 || npdu_default_max_retention_requ_.count() != 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> its_lock(services_mutex_);
+    auto find_address = services_by_ip_port_.find(_ip_target);
+    if (find_address == services_by_ip_port_.end()) {
+        return false;
+    }
+    auto find_port = find_address->second.find(_port_target);
+    if (find_port == find_address->second.end()) {
+        return false;
+    }
+    for (const auto& [its_service_id, its_service] : find_port->second) {
+        for (const auto& [its_method, its_times] : its_service->debounce_times_requests_) {
+            if (its_times[0].count() != 0 || its_times[1].count() != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool configuration_impl::is_someip(service_t _service, instance_t _instance) const {
     auto its_service = find_service(_service, _instance);
     if (its_service)

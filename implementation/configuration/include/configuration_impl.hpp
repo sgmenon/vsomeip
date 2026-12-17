@@ -109,6 +109,7 @@ public:
     VSOMEIP_EXPORT void get_configured_timing_responses(service_t _service, const std::string& _ip_service, std::uint16_t _port_service,
                                                         method_t _method, std::chrono::nanoseconds* _debounce_time,
                                                         std::chrono::nanoseconds* _max_retention_time) const;
+    VSOMEIP_EXPORT bool has_npdu_timing_requests(const std::string& _ip_target, std::uint16_t _port_target) const;
 
     VSOMEIP_EXPORT bool is_someip(service_t _service, instance_t _instance) const;
 

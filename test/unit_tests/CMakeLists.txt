@@ -6,6 +6,7 @@
 project("unit_tests_bin" LANGUAGES CXX)
 
 add_subdirectory(configuration_version_tests)
+add_subdirectory(configuration_npdu_tests)
 add_subdirectory(message_payload_impl_tests)
 add_subdirectory(message_serializer_tests)
 add_subdirectory(message_deserializer_tests)
