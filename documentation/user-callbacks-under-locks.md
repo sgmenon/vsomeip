@@ -1,8 +1,8 @@
 # User callbacks invoked while holding internal locks
 
 > **Status.** Analysis and proposal. Item A was a confirmed deadlock and is
-> fixed on this branch, with a regression test. Items B–E are open for
-> discussion. Line numbers refer to branch `smenon/RemoveMutexes`.
+> fixed on this branch, with a regression test. Item C is fixed. Items B,
+> D and E are open for discussion. Line numbers refer to branch `smenon/RemoveMutexes`.
 
 ## 1. Summary
 
@@ -197,9 +197,12 @@ locks it again. It also calls the handler while the map iterator is live,
 so a re-entrant insert that rehashes or erases would be undefined
 behaviour if the container weren't a node-based map.
 
-**Fix.** Under the lock, move the handler out and erase the entry. Release
-the lock, then call the handler. `security_update_handlers_mutex_` can
-then be a plain `std::mutex`. That's one more recursive mutex gone.
+**Fixed.** `take_pending_security_update_handler()` moves the handler out
+and erases the entry under the lock, and both callers invoke it after the
+lock is released. `security_update_handlers_mutex_` is now a plain
+`std::mutex`. Because the entry is erased under the lock, only one of the
+timeout and response paths can ever claim the handler, so it still runs
+exactly once.
 
 ### D. SD acceptance and reboot notification handlers under the SD message locks
 
@@ -293,7 +296,7 @@ better expressed as explicit state than as long-held mutexes.
 | Order | Item                                                              | Size                        |
 | ----- | ----------------------------------------------------------------- | --------------------------- |
 | 1     | A. Routing-ready handler outside `on_state_change_mutex_`         | Done                        |
-| 2     | C. Security handlers outside their lock; mutex made non-recursive | Small                       |
+| 2     | C. Security handlers outside their lock; mutex made non-recursive | Done                        |
 | 3     | B. Release `update_remote_subscription_mutex_` before forwarding  | Small–medium                |
 | 4     | D. Acceptance and reboot handlers outside the SD message locks    | Small                       |
 | 5     | Narrow the SD `on_message` locks (fixes the rest of B, D, E)      | Medium; needs network tests |
