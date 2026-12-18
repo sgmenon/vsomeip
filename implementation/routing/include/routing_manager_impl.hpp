@@ -6,6 +6,8 @@
 #ifndef VSOMEIP_V3_ROUTING_MANAGER_IMPL_HPP_
 #define VSOMEIP_V3_ROUTING_MANAGER_IMPL_HPP_
 
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -338,6 +340,8 @@ private:
     void send_expired_subscription(client_t _offering_client, const service_t _service, const instance_t _instance,
                                    const eventgroup_t _eventgroup, const std::set<client_t>& _removed, const remote_subscription_id_t _id);
 
+    void run_remote_subscription_forwards(std::unique_lock<std::mutex>& _update_lock);
+
     void cleanup_server_endpoint(service_t _service, const std::shared_ptr<endpoint>& _endpoint);
 
     pending_remote_offer_id_t pending_remote_offer_add(service_t _service, instance_t _instance);
@@ -442,8 +446,13 @@ private:
     std::tuple<service_t, instance_t, method_t> message_to_discard_;
     uint32_t ignored_statistics_counter_;
 
-    // synchronize update_remote_subscription() and send_(un)subscription()
+    // Guards remote subscription state updates and the forward queue below.
+    // Never hold while forwarding: forwarding can invoke the user's subscription handler inline.
     std::mutex update_remote_subscription_mutex_;
+    // Forwards (subscribe/unsubscribe/expire) queued under the lock in state-update order and
+    // run after it is released, by one thread at a time, so the offering app sees them in that order.
+    std::deque<std::function<void()>> remote_subscription_forwards_;
+    bool is_forwarding_remote_subscriptions_{false};
 
     message_acceptance_handler_t message_acceptance_handler_;
 
