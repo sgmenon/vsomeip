@@ -113,16 +113,21 @@ void routing_manager_client::start() {
             receiver_ = ep_mgr_->create_local_server(shared_from_this());
         }
     }
-    {
+    auto its_sender = get_sender();
+    if (!its_sender) {
+        // application has been stopped and started again
+        its_sender = ep_mgr_->create_local(VSOMEIP_ROUTING_CLIENT);
         std::scoped_lock its_sender_lock(sender_mutex_);
-        if (!sender_) {
-            // application has been stopped and started again
-            sender_ = ep_mgr_->create_local(VSOMEIP_ROUTING_CLIENT);
-        }
-        if (sender_) {
-            sender_->start();
-        }
+        sender_ = its_sender;
     }
+    if (its_sender) {
+        its_sender->start();
+    }
+}
+
+std::shared_ptr<endpoint> routing_manager_client::get_sender() const {
+    std::scoped_lock its_sender_lock{sender_mutex_};
+    return sender_;
 }
 
 void routing_manager_client::stop() {
@@ -167,13 +172,13 @@ void routing_manager_client::stop() {
         receiver_ = nullptr;
     }
 
+    std::shared_ptr<endpoint> its_sender;
     {
         std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->stop(false);
-        }
-        // delete the sender
-        sender_ = nullptr;
+        its_sender = std::move(sender_);
+    }
+    if (its_sender) {
+        its_sender->stop(false);
     }
 
     for (const auto client : ep_mgr_->get_connected_clients()) {
@@ -257,9 +262,8 @@ void routing_manager_client::ping_host() {
 
     if (its_error == protocol::error_e::ERROR_OK) {
 
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else {
         VSOMEIP_ERROR << __func__ << ": ping command serialization failed (" << std::dec << int(its_error) << ")";
@@ -309,8 +313,7 @@ bool routing_manager_client::send_offer_service(client_t _client, service_t _ser
     its_offer.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_ && sender_->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
+        if (auto its_sender = get_sender(); its_sender && its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
             return true;
         }
         VSOMEIP_ERROR << "rmc::" << __func__ << ": failure offerring service " << std::hex << std::setfill('0') << std::setw(4) << _service
@@ -355,9 +358,8 @@ void routing_manager_client::stop_offer_service(client_t _client, service_t _ser
             its_command.serialize(its_buffer, its_error);
 
             if (its_error == protocol::error_e::ERROR_OK) {
-                std::scoped_lock its_sender_lock{sender_mutex_};
-                if (sender_) {
-                    sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+                if (auto its_sender = get_sender()) {
+                    its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
                 }
             } else {
                 VSOMEIP_ERROR << __func__ << ": stop offer serialization failed (" << std::dec << static_cast<int>(its_error) << ")";
@@ -517,9 +519,8 @@ void routing_manager_client::unregister_event(client_t _client, service_t _servi
             protocol::error_e its_error;
             its_command.serialize(its_buffer, its_error);
             if (its_error == protocol::error_e::ERROR_OK) {
-                std::scoped_lock its_sender_lock{sender_mutex_};
-                if (sender_) {
-                    sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+                if (auto its_sender = get_sender()) {
+                    its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
                 }
             }
         }
@@ -609,9 +610,8 @@ void routing_manager_client::send_subscribe(client_t _client, service_t _service
                               << _event;
             }
         } else {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+            if (auto its_sender = get_sender()) {
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
             }
         }
     } else {
@@ -643,9 +643,8 @@ void routing_manager_client::send_subscribe_nack(client_t _subscriber, service_t
             }
         }
         {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+            if (auto its_sender = get_sender()) {
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
             }
         }
     } else {
@@ -677,9 +676,8 @@ void routing_manager_client::send_subscribe_ack(client_t _subscriber, service_t 
             }
         }
         {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+            if (auto its_sender = get_sender()) {
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
             }
         }
     } else {
@@ -718,9 +716,8 @@ void routing_manager_client::unsubscribe(client_t _client, const vsomeip_sec_cli
                 if (its_target) {
                     its_target->send(&its_buffer[0], uint32_t(its_buffer.size()));
                 } else {
-                    std::scoped_lock its_sender_lock{sender_mutex_};
-                    if (sender_) {
-                        sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+                    if (auto its_sender = get_sender()) {
+                        its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
                     }
                 }
             } else {
@@ -890,13 +887,11 @@ bool routing_manager_client::send_with_someip_sequence(client_t _client, const b
 
     bool message_to_stub(false);
     if (!its_target) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            its_target = sender_;
-            message_to_stub = true;
-        } else {
+        its_target = get_sender();
+        if (!its_target) {
             return false;
         }
+        message_to_stub = true;
     }
 
     bool send(true);
@@ -938,22 +933,16 @@ void routing_manager_client::on_connect(const std::shared_ptr<endpoint>& _endpoi
 
     _endpoint->set_connected(true);
     _endpoint->set_established(true);
-    {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (_endpoint != sender_) {
-            return;
-        }
+    if (_endpoint != get_sender()) {
+        return;
     }
     is_connected_ = true;
     assign_client();
 }
 
 void routing_manager_client::on_disconnect(const std::shared_ptr<endpoint>& _endpoint) {
-    {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (_endpoint != sender_) {
-            return;
-        }
+    if (_endpoint != get_sender()) {
+        return;
     }
     is_connected_ = false;
 
@@ -1876,9 +1865,8 @@ void routing_manager_client::reconnect(const std::map<client_t, std::string>& _c
         VSOMEIP_ERROR << "vSomeIP Security: Client 0x" << std::hex << std::setfill('0') << std::setw(4) << get_client()
                       << " :  routing_manager_client::reconnect: isn't allowed"
                       << " to use the server endpoint due to credential check failed!";
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->stop(true);
+        if (auto its_sender = get_sender()) {
+            its_sender->stop(true);
         }
         return;
     }
@@ -1891,11 +1879,8 @@ void routing_manager_client::reconnect(const std::map<client_t, std::string>& _c
         }
     }
 
-    {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->restart(true);
-        }
+    if (auto its_sender = get_sender()) {
+        its_sender->restart(true);
     }
 }
 
@@ -1924,22 +1909,22 @@ void routing_manager_client::assign_client() {
     }
 
     if (is_connected_) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
+        if (auto its_sender = get_sender()) {
             VSOMEIP_DEBUG << "rmc::" << __func__ << ": state_ change " << to_string(state_.load()) << " -> "
                           << to_string(inner_state_type_e::ST_ASSIGNING);
             state_ = inner_state_type_e::ST_ASSIGNING;
 
-            sender_->send(&its_buffer[0], static_cast<uint32_t>(its_buffer.size()));
-
+            // Armed before sending so the ack can never arrive before there is a timer to cancel.
             {
                 std::scoped_lock its_register_application_lock{register_application_timer_mutex_};
                 register_application_timer_.cancel();
                 register_application_timer_.expires_after(std::chrono::milliseconds(3000));
-                register_application_timer_.async_wait(std::bind(&routing_manager_client::assign_client_timeout_cbk,
-                                                                 std::dynamic_pointer_cast<routing_manager_client>(shared_from_this()),
-                                                                 std::placeholders::_1));
+                register_application_timer_.async_wait(
+                        [self = std::dynamic_pointer_cast<routing_manager_client>(shared_from_this())](
+                                const boost::system::error_code& _error) { self->assign_client_timeout_cbk(_error); });
             }
+
+            its_sender->send(&its_buffer[0], static_cast<uint32_t>(its_buffer.size()));
         } else {
             VSOMEIP_WARNING << __func__ << ": (" << std::hex << std::setfill('0') << std::setw(4) << get_client()
                             << ") sender not initialized. Ignoring client assignment";
@@ -1978,21 +1963,22 @@ void routing_manager_client::register_application() {
 
     if (its_error == protocol::error_e::ERROR_OK) {
         if (is_connected_) {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
+            if (auto its_sender = get_sender()) {
                 VSOMEIP_DEBUG << "rmc::" << __func__ << ": state_ change " << to_string(state_.load()) << " -> "
                               << to_string(inner_state_type_e::ST_REGISTERING);
                 state_ = inner_state_type_e::ST_REGISTERING;
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
 
+                // Armed before sending so the ack can never arrive before there is a timer to cancel.
                 {
                     std::scoped_lock its_register_application_lock{register_application_timer_mutex_};
                     register_application_timer_.cancel();
                     register_application_timer_.expires_after(std::chrono::milliseconds(3000));
-                    register_application_timer_.async_wait(std::bind(&routing_manager_client::register_application_timeout_cbk,
-                                                                     std::dynamic_pointer_cast<routing_manager_client>(shared_from_this()),
-                                                                     std::placeholders::_1));
+                    register_application_timer_.async_wait(
+                            [self = std::dynamic_pointer_cast<routing_manager_client>(shared_from_this())](
+                                    const boost::system::error_code& _error) { self->register_application_timeout_cbk(_error); });
                 }
+
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
 
                 // Send a `config_command` to share our hostname with the other application.
                 protocol::config_command its_command_config;
@@ -2003,7 +1989,7 @@ void routing_manager_client::register_application() {
                 its_command_config.serialize(its_buffer_config, its_error);
 
                 if (its_error == protocol::error_e::ERROR_OK) {
-                    sender_->send(&its_buffer_config[0], static_cast<uint32_t>(its_buffer_config.size()));
+                    its_sender->send(&its_buffer_config[0], static_cast<uint32_t>(its_buffer_config.size()));
                 } else {
                     VSOMEIP_ERROR << __func__ << ": config command serialization failed(" << std::dec << int(its_error) << ")";
                 }
@@ -2025,9 +2011,8 @@ void routing_manager_client::deregister_application() {
 
     if (its_error == protocol::error_e::ERROR_OK) {
         if (is_connected_) {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+            if (auto its_sender = get_sender()) {
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
             }
         }
     } else
@@ -2045,9 +2030,8 @@ void routing_manager_client::send_pong() const {
 
     if (its_error == protocol::error_e::ERROR_OK) {
         if (is_connected_) {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (sender_) {
-                sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+            if (auto its_sender = get_sender()) {
+                its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
             }
         }
     } else
@@ -2067,8 +2051,7 @@ bool routing_manager_client::send_request_services(const std::set<protocol::serv
     protocol::error_e its_error;
     its_command.serialize(its_buffer, its_error);
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_ && sender_->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
+        if (auto its_sender = get_sender(); its_sender && its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
             return true;
         }
         VSOMEIP_ERROR << "rmc::" << __func__ << ": Failed to send requested services";
@@ -2092,9 +2075,8 @@ void routing_manager_client::send_release_service(client_t _client, service_t _s
     protocol::error_e its_error;
     its_command.serialize(its_buffer, its_error);
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     }
 }
@@ -2121,8 +2103,7 @@ bool routing_manager_client::send_pending_event_registrations(client_t _client) 
         its_command.serialize(its_buffer, its_error);
 
         if (its_error == protocol::error_e::ERROR_OK) {
-            std::scoped_lock its_sender_lock{sender_mutex_};
-            if (!(sender_ && sender_->send(&its_buffer[0], uint32_t(its_buffer.size())))) {
+            if (auto its_sender = get_sender(); !(its_sender && its_sender->send(&its_buffer[0], uint32_t(its_buffer.size())))) {
                 VSOMEIP_ERROR << "rmc::" << __func__ << " : failed to send pending registration to host";
                 sent = false;
             }
@@ -2160,9 +2141,8 @@ void routing_manager_client::send_register_event(client_t _client, service_t _se
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
 
         if (_is_provided) {
@@ -2326,14 +2306,11 @@ void routing_manager_client::notify_remote_initially(service_t _service, instanc
 
                 std::shared_ptr<serializer> its_serializer(get_serializer());
                 if (its_serializer->serialize(its_notification.get())) {
-                    {
-                        std::scoped_lock its_sender_lock{sender_mutex_};
-                        if (sender_) {
-                            auto its_frame = std::make_shared<message_buffer_t>(its_serializer->get_data(),
-                                                                                its_serializer->get_data() + its_serializer->get_size());
-                            send_local(sender_, VSOMEIP_ROUTING_CLIENT, sequence_from_frame(its_frame), _instance, false,
-                                       protocol::id_e::NOTIFY_ID, 0);
-                        }
+                    if (auto its_sender = get_sender()) {
+                        auto its_frame = std::make_shared<message_buffer_t>(its_serializer->get_data(),
+                                                                            its_serializer->get_data() + its_serializer->get_size());
+                        send_local(its_sender, VSOMEIP_ROUTING_CLIENT, sequence_from_frame(its_frame), _instance, false,
+                                   protocol::id_e::NOTIFY_ID, 0);
                     }
                     its_serializer->reset();
                     put_serializer(its_serializer);
@@ -2405,12 +2382,11 @@ void routing_manager_client::assign_client_timeout_cbk(boost::system::error_code
             }
         }
         if (register_again) {
-            std::scoped_lock its_sender_lock{sender_mutex_};
             VSOMEIP_ERROR << "Client " << std::hex << std::setfill('0') << std::setw(4) << get_client()
                           << " ASSIGN_CLIENT_ACK timeout, no response from host! Will reconnect";
 
-            if (sender_) {
-                sender_->restart();
+            if (auto its_sender = get_sender()) {
+                its_sender->restart();
             }
         }
     } else if (_error != boost::asio::error::operation_aborted) { // ignore error when timer is
@@ -2433,12 +2409,12 @@ void routing_manager_client::register_application_timeout_cbk(boost::system::err
     }
 
     if (register_again) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
         VSOMEIP_ERROR << "Client " << std::hex << std::setfill('0') << std::setw(4) << get_client()
                       << " REGISTER_APPLICATION timeout, no response from host! Will reconnect";
 
-        if (sender_)
-            sender_->restart();
+        if (auto its_sender = get_sender()) {
+            its_sender->restart();
+        }
     }
 }
 
@@ -2453,8 +2429,7 @@ bool routing_manager_client::send_registered_ack() {
 
     if (its_error == protocol::error_e::ERROR_OK) {
 
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_ && sender_->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
+        if (auto its_sender = get_sender(); its_sender && its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()))) {
             return true;
         }
         VSOMEIP_ERROR << "rmc::" << __func__ << ": failed sending registered ack";
@@ -2595,9 +2570,8 @@ void routing_manager_client::send_get_offered_services_info(client_t _client, of
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else
         VSOMEIP_ERROR << __func__ << ": offered service request command serialization failed (" << std::dec << int(its_error) << ")";
@@ -2618,9 +2592,8 @@ void routing_manager_client::send_unsubscribe_ack(service_t _service, instance_t
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else
         VSOMEIP_ERROR << __func__ << ": unsubscribe ack command serialization failed (" << std::dec << int(its_error) << ")";
@@ -2647,9 +2620,8 @@ void routing_manager_client::send_resend_provided_event_response(pending_remote_
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else
         VSOMEIP_ERROR << __func__ << ": resend provided event command serialization failed (" << std::dec << int(its_error) << ")";
@@ -2667,9 +2639,8 @@ void routing_manager_client::send_update_security_policy_response(pending_securi
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else
         VSOMEIP_ERROR << __func__ << ": update security policy response command serialization failed (" << std::dec << int(its_error)
@@ -2687,9 +2658,8 @@ void routing_manager_client::send_remove_security_policy_response(pending_securi
     its_command.serialize(its_buffer, its_error);
 
     if (its_error == protocol::error_e::ERROR_OK) {
-        std::scoped_lock its_sender_lock{sender_mutex_};
-        if (sender_) {
-            sender_->send(&its_buffer[0], uint32_t(its_buffer.size()));
+        if (auto its_sender = get_sender()) {
+            its_sender->send(&its_buffer[0], uint32_t(its_buffer.size()));
         }
     } else
         VSOMEIP_ERROR << __func__ << ": update security policy response command serialization failed (" << std::dec << int(its_error)
@@ -2755,9 +2725,9 @@ void routing_manager_client::on_client_assign_ack(const client_t& _client) {
 
                     host_->set_client(VSOMEIP_CLIENT_UNSET);
 
-                    std::scoped_lock its_sender_lock{sender_mutex_};
-                    if (sender_)
-                        sender_->restart();
+                    if (auto its_sender = get_sender()) {
+                        its_sender->restart();
+                    }
                 }
             } else {
                 VSOMEIP_WARNING << __func__ << ": (" << host_->get_name() << ":" << std::hex << std::setfill('0') << std::setw(4) << _client
