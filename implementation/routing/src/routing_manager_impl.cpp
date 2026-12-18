@@ -427,6 +427,9 @@ void routing_manager_impl::start() {
     netlink_connector_->start();
 #else
     start_ip_routing();
+    if (routing_ready_handler_) {
+        routing_ready_handler_();
+    }
 #endif
 
     if (stub_)
@@ -4054,6 +4057,7 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
     };
 
     bool switch_to_resumed = false;
+    bool has_started_ip_routing = false;
 
     {
         std::scoped_lock its_lock(on_state_change_mutex_);
@@ -4076,6 +4080,7 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
         if (is_external_routing_ready()) {
             if (!routing_running_) {
                 start_ip_routing();
+                has_started_ip_routing = true;
             }
 
             auto its_routing_state{get_routing_state()};
@@ -4087,6 +4092,10 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
         }
     }
 
+    if (has_started_ip_routing && routing_ready_handler_) {
+        routing_ready_handler_();
+    }
+
     if (switch_to_resumed) {
         set_routing_state(routing_state_e::RS_RESUMED);
     }
@@ -4096,10 +4105,6 @@ void routing_manager_impl::start_ip_routing() {
 #if defined(_WIN32) || defined(__QNX__)
     if_state_running_ = true;
 #endif
-
-    if (routing_ready_handler_) {
-        routing_ready_handler_();
-    }
 
     if (discovery_) {
         if (!is_suspended()) {

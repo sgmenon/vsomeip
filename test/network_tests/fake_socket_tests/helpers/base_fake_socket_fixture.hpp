@@ -64,6 +64,12 @@ struct base_fake_socket_fixture : ::testing::Test {
     void create_app(std::string const& _name);
 
     /**
+     * Returns the testing::app created with create_app(), or nullptr. Allows
+     * configuring the app before start_client() starts it.
+     */
+    app* find_app(std::string const& _name);
+
+    /**
      * 0. Checks if an app with this name had been created before. Returns nullptr if not.
      * 1. Registers the name as an identifier with the @socket_manager,
      * 2. start the testing::app

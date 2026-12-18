@@ -41,6 +41,11 @@ void base_fake_socket_fixture::create_app(std::string const& _name) {
     LOCAL_LOG << "Application: " << _name << " is created";
 }
 
+app* base_fake_socket_fixture::find_app(std::string const& _name) {
+    auto const it = name_to_client_.find(_name);
+    return it == name_to_client_.end() ? nullptr : it->second.get();
+}
+
 app* base_fake_socket_fixture::start_client(std::string const& _name) {
     LOCAL_LOG << "Application: " << _name << " will be started";
     auto const it = name_to_client_.find(_name);
