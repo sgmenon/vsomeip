@@ -60,7 +60,6 @@ public:
     virtual ~service_discovery_impl();
 
     boost::asio::io_context& get_io();
-    std::recursive_mutex& get_subscribed_mutex();
 
     void init();
     void start();
@@ -305,7 +304,9 @@ private:
     requests_t requested_;
     std::mutex requested_mutex_;
     std::map<service_t, std::map<instance_t, std::map<eventgroup_t, std::shared_ptr<subscription>>>> subscribed_;
-    std::recursive_mutex subscribed_mutex_;
+    // Never hold while calling host_ functions that can call back into
+    // subscribe/unsubscribe (e.g. add_routing_info, on_subscribe_ack).
+    std::mutex subscribed_mutex_;
 
     std::mutex serialize_mutex_;
     std::mutex deserialize_mutex_;

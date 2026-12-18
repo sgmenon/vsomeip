@@ -1628,7 +1628,7 @@ void routing_manager_impl::on_availability(service_t _service, instance_t _insta
             // remote service
             if (VSOMEIP_ROUTING_CLIENT == its_local_client) {
                 static const ttl_t configured_ttl(configuration_->get_sd_ttl());
-                std::scoped_lock its_lock{discovery_->get_subscribed_mutex(), pending_subscription_mutex_};
+                std::scoped_lock its_lock{pending_subscription_mutex_};
                 for (auto& ps : pending_subscriptions_) {
                     if (ps.service_ == _service && ps.instance_ == _instance && ps.major_ == _major) {
                         auto its_info = find_eventgroup(_service, _instance, ps.eventgroup_);

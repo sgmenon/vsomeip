@@ -231,10 +231,6 @@ void service_discovery_impl::update_request(service_t _service, instance_t _inst
     }
 }
 
-std::recursive_mutex& service_discovery_impl::get_subscribed_mutex() {
-    return subscribed_mutex_;
-}
-
 void service_discovery_impl::subscribe(service_t _service, instance_t _instance, eventgroup_t _eventgroup, major_version_t _major,
                                        ttl_t _ttl, client_t _client, const std::shared_ptr<eventgroupinfo>& _info) {
 
@@ -243,7 +239,7 @@ void service_discovery_impl::subscribe(service_t _service, instance_t _instance,
         return;
     }
 
-    std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+    std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
     auto found_service = subscribed_.find(_service);
     if (found_service != subscribed_.end()) {
         auto found_instance = found_service->second.find(_instance);
@@ -367,7 +363,7 @@ void service_discovery_impl::unsubscribe(service_t _service, instance_t _instanc
 
     boost::asio::ip::address its_address;
     {
-        std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
         auto found_service = subscribed_.find(_service);
         if (found_service != subscribed_.end()) {
             auto found_instance = found_service->second.find(_instance);
@@ -437,7 +433,7 @@ void service_discovery_impl::unsubscribe_all(service_t _service, instance_t _ins
     boost::asio::ip::address its_address;
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
         auto found_service = subscribed_.find(_service);
         if (found_service != subscribed_.end()) {
             auto found_instance = found_service->second.find(_instance);
@@ -473,7 +469,7 @@ void service_discovery_impl::unsubscribe_all_on_suspend() {
     std::map<boost::asio::ip::address, std::vector<std::shared_ptr<message_impl>>> its_stopsubscribes;
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
         for (auto its_service : subscribed_) {
             for (auto its_instance : its_service.second) {
                 for (auto& its_eventgroup : its_instance.second) {
@@ -512,7 +508,7 @@ void service_discovery_impl::unsubscribe_all_on_suspend() {
 
 void service_discovery_impl::remove_subscriptions(service_t _service, instance_t _instance) {
 
-    std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+    std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
     auto found_service = subscribed_.find(_service);
     if (found_service != subscribed_.end()) {
         found_service->second.erase(_instance);
@@ -869,7 +865,6 @@ void service_discovery_impl::insert_subscription_ack(const std::shared_ptr<remot
                                                      const std::shared_ptr<eventgroupinfo>& _info, ttl_t _ttl,
                                                      const std::shared_ptr<endpoint_definition>& _target,
                                                      const std::set<client_t>& _clients) {
-    std::unique_lock<std::recursive_mutex> its_lock(_acknowledgement->get_lock());
     auto its_message = _acknowledgement->get_current_message();
 
     auto its_service = _info->get_service();
@@ -978,7 +973,6 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
 #endif
     std::lock_guard<std::mutex> its_lock(check_ttl_mutex_);
     std::lock_guard<std::mutex> its_session_lock(sessions_received_mutex_);
-    std::lock_guard<std::recursive_mutex> its_subscribed_lock(subscribed_mutex_);
 
     if (is_suspended_) {
         return;
@@ -1108,18 +1102,8 @@ void service_discovery_impl::on_message(const byte_t* _data, length_t _length, c
             }
         }
 
-        {
-            std::unique_lock<std::recursive_mutex> its_lock_inner(its_acknowledgement->get_lock());
-            its_acknowledgement->complete();
-            // TODO: Check the following logic...
-            if (its_acknowledgement->has_subscription()) {
-                update_acknowledgement(its_acknowledgement);
-            } else {
-                if (!its_acknowledgement->is_pending() && !its_acknowledgement->is_done()) {
-                    send_subscription_ack(its_acknowledgement);
-                }
-            }
-        }
+        its_acknowledgement->complete();
+        update_acknowledgement(its_acknowledgement);
 
         // check resubscriptions for validity
         for (auto iter = its_resubscribes.begin(); iter != its_resubscribes.end();) {
@@ -1405,6 +1389,7 @@ void service_discovery_impl::process_offerservice_serviceentry(service_t _servic
 
     // No need to resubscribe for unicast offers
     if (_received_via_multicast) {
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
         auto found_service = subscribed_.find(_service);
         if (found_service != subscribed_.end()) {
             auto found_instance = found_service->second.find(_instance);
@@ -1515,7 +1500,7 @@ void service_discovery_impl::on_endpoint_connected(service_t _service, instance_
         get_subscription_address(its_dummy, _endpoint, its_address);
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
         auto found_service = subscribed_.find(_service);
         if (found_service != subscribed_.end()) {
             auto found_instance = found_service->second.find(_instance);
@@ -2172,25 +2157,32 @@ void service_discovery_impl::handle_eventgroup_subscription_nack(service_t _serv
                                                                  uint8_t _counter, const std::set<client_t>& _clients) {
     (void)_counter;
 
-    std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
-    auto found_service = subscribed_.find(_service);
-    if (found_service != subscribed_.end()) {
-        auto found_instance = found_service->second.find(_instance);
-        if (found_instance != found_service->second.end()) {
-            auto found_eventgroup = found_instance->second.find(_eventgroup);
-            if (found_eventgroup != found_instance->second.end()) {
-                auto its_subscription = found_eventgroup->second;
-                for (const auto its_client : _clients) {
-                    host_->on_subscribe_nack(its_client, _service, _instance, _eventgroup, true, PENDING_SUBSCRIPTION_ID);
-                }
-
-                if (!its_subscription->is_selective()) {
-                    auto its_reliable = its_subscription->get_endpoint(true);
-                    if (its_reliable)
-                        its_reliable->restart();
+    std::shared_ptr<subscription> its_subscription;
+    {
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
+        auto found_service = subscribed_.find(_service);
+        if (found_service != subscribed_.end()) {
+            auto found_instance = found_service->second.find(_instance);
+            if (found_instance != found_service->second.end()) {
+                auto found_eventgroup = found_instance->second.find(_eventgroup);
+                if (found_eventgroup != found_instance->second.end()) {
+                    its_subscription = found_eventgroup->second;
                 }
             }
         }
+    }
+    if (!its_subscription) {
+        return;
+    }
+
+    for (const auto its_client : _clients) {
+        host_->on_subscribe_nack(its_client, _service, _instance, _eventgroup, true, PENDING_SUBSCRIPTION_ID);
+    }
+
+    if (!its_subscription->is_selective()) {
+        auto its_reliable = its_subscription->get_endpoint(true);
+        if (its_reliable)
+            its_reliable->restart();
     }
 }
 
@@ -2202,24 +2194,36 @@ void service_discovery_impl::handle_eventgroup_subscription_ack(service_t _servi
     (void)_ttl;
     (void)_counter;
 
-    std::lock_guard<std::recursive_mutex> its_lock(subscribed_mutex_);
-    auto found_service = subscribed_.find(_service);
-    if (found_service != subscribed_.end()) {
-        auto found_instance = found_service->second.find(_instance);
-        if (found_instance != found_service->second.end()) {
-            auto found_eventgroup = found_instance->second.find(_eventgroup);
-            if (found_eventgroup != found_instance->second.end()) {
-                for (const auto its_client : _clients) {
-                    if (found_eventgroup->second->get_state(its_client) == subscription_state_e::ST_NOT_ACKNOWLEDGED) {
-                        found_eventgroup->second->set_state(its_client, subscription_state_e::ST_ACKNOWLEDGED);
-                        host_->on_subscribe_ack(its_client, _service, _instance, _eventgroup, ANY_EVENT, PENDING_SUBSCRIPTION_ID);
+    bool is_subscribed(false);
+    std::vector<client_t> its_acked_clients;
+    {
+        std::lock_guard<std::mutex> its_lock(subscribed_mutex_);
+        auto found_service = subscribed_.find(_service);
+        if (found_service != subscribed_.end()) {
+            auto found_instance = found_service->second.find(_instance);
+            if (found_instance != found_service->second.end()) {
+                auto found_eventgroup = found_instance->second.find(_eventgroup);
+                if (found_eventgroup != found_instance->second.end()) {
+                    is_subscribed = true;
+                    for (const auto its_client : _clients) {
+                        if (found_eventgroup->second->get_state(its_client) == subscription_state_e::ST_NOT_ACKNOWLEDGED) {
+                            found_eventgroup->second->set_state(its_client, subscription_state_e::ST_ACKNOWLEDGED);
+                            its_acked_clients.push_back(its_client);
+                        }
                     }
-                }
-                if (_address.is_multicast()) {
-                    host_->on_subscribe_ack_with_multicast(_service, _instance, _sender, _address, _port);
                 }
             }
         }
+    }
+    if (!is_subscribed) {
+        return;
+    }
+
+    for (const auto its_client : its_acked_clients) {
+        host_->on_subscribe_ack(its_client, _service, _instance, _eventgroup, ANY_EVENT, PENDING_SUBSCRIPTION_ID);
+    }
+    if (_address.is_multicast()) {
+        host_->on_subscribe_ack_with_multicast(_service, _instance, _sender, _address, _port);
     }
 }
 
@@ -2883,7 +2887,6 @@ void service_discovery_impl::update_remote_subscription(const std::shared_ptr<re
             }
         }
         if (its_ack) {
-            std::unique_lock<std::recursive_mutex> its_lock(its_ack->get_lock());
             update_acknowledgement(its_ack);
         }
     }
@@ -2891,7 +2894,7 @@ void service_discovery_impl::update_remote_subscription(const std::shared_ptr<re
 
 void service_discovery_impl::update_acknowledgement(const std::shared_ptr<remote_subscription_ack>& _acknowledgement) {
 
-    if (_acknowledgement->is_complete() && !_acknowledgement->is_pending() && !_acknowledgement->is_done()) {
+    if (_acknowledgement->try_finish()) {
 
         send_subscription_ack(_acknowledgement);
 
@@ -3233,11 +3236,6 @@ std::shared_ptr<subscription> service_discovery_impl::create_subscription(major_
 }
 
 void service_discovery_impl::send_subscription_ack(const std::shared_ptr<remote_subscription_ack>& _acknowledgement) {
-
-    if (_acknowledgement->is_done())
-        return;
-
-    _acknowledgement->done();
 
     std::uint32_t its_max_answers(1); // Must be 1 as "_acknowledgement" not
                                       // necessarily contains subscriptions

@@ -22,32 +22,28 @@ class remote_subscription_ack {
 public:
     remote_subscription_ack(const boost::asio::ip::address& _address);
 
-    // The complete flag signals whether or not all subscribes
-    // of a message have been inserted.
-    bool is_complete() const;
+    // Signals that all subscribes of the received message have been inserted.
     void complete();
 
-    // The done flag signals whether or not all subscribes
-    // have been processed.
-    bool is_done() const;
-    void done();
+    // Returns true exactly once: for the caller that observes the ack as
+    // complete with no pending subscriptions. That caller owns sending it.
+    bool try_finish();
 
+    // The messages are filled by the receiving thread before complete() and
+    // by the try_finish() winner afterwards, never concurrently.
     std::vector<std::shared_ptr<message_impl>> get_messages() const;
     std::shared_ptr<message_impl> get_current_message() const;
     std::shared_ptr<message_impl> add_message();
 
     boost::asio::ip::address get_target_address() const;
 
-    bool is_pending() const;
-
     std::set<std::shared_ptr<remote_subscription>> get_subscriptions() const;
     void add_subscription(const std::shared_ptr<remote_subscription>& _subscription);
-    bool has_subscription() const;
-
-    std::unique_lock<std::recursive_mutex> get_lock();
 
 private:
-    std::recursive_mutex mutex_;
+    bool is_pending_unlocked() const;
+
+    mutable std::mutex mutex_;
     std::vector<std::shared_ptr<message_impl>> messages_;
     bool is_complete_;
     bool is_done_;
