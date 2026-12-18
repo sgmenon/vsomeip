@@ -10,6 +10,7 @@
 
 #include <boost/asio/strand.hpp>
 #include <boost/asio/ip/udp.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include <vsomeip/defines.hpp>
 
@@ -48,6 +49,7 @@ public:
 
 private:
     void send_queued(std::pair<buffer_sequence_ptr_t, uint32_t>& _entry);
+    void send_queued_now(const std::pair<buffer_sequence_ptr_t, uint32_t>& _entry);
     void get_configured_times_from_endpoint(service_t _service, method_t _method, std::chrono::nanoseconds* _debouncing,
                                             std::chrono::nanoseconds* _maximum_retention) const;
     void connect();
@@ -65,8 +67,10 @@ private:
     const int udp_receive_buffer_size_;
     std::shared_ptr<tp::tp_reassembler> tp_reassembler_;
 
-    std::mutex last_sent_mutex_;
+    // SOME/IP-TP separation time between segments, strand only.
     std::chrono::steady_clock::time_point last_sent_;
+    boost::asio::steady_timer separation_timer_;
+    buffer_sequence_ptr_t separation_pending_;
 };
 
 } // namespace vsomeip_v3

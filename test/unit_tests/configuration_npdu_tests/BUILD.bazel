@@ -1,0 +1,13 @@
+# Copyright (C) 2026 GM GLOBAL TECHNOLOGY OPERATIONS LLC ALL RIGHTS RESERVED.
+
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_test(
+    name = "configuration_npdu_tests",
+    srcs = glob(["*.cpp"]),
+    deps = [
+        "//:vsomeip-lib",
+        "//test/unit_tests:test_main",
+        "@googletest//:gtest",
+    ],
+)

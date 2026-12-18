@@ -103,11 +103,19 @@ protected:
     void start_connect_timer();
     void start_connecting_timer();
     bool check_message_size(uint32_t _size) const;
-    typename endpoint_impl<Protocol>::cms_ret_e segment_message(const std::uint8_t* const _data, std::uint32_t _size);
-    bool check_queue_limit(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size) const;
+    bool get_segmentation_parameters(const buffer_sequence_ptr_t& _sequence, std::uint16_t& _max_segment_length,
+                                     std::uint32_t& _separation_time);
+    // Reserves _size bytes against queue_limit_ until the strand has enqueued them.
+    // Safe to call from any thread; release with release_reservation() on the strand.
+    bool reserve_queue_space(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size);
+    void release_reservation(std::uint32_t _size);
     // Bytes held in the batching stage (train_ and dispatched_trains_) that are
-    // not yet in queue_. The caller must hold mutex_.
+    // not yet in queue_. Strand only.
     std::size_t get_pending_train_size() const;
+    // Strand only: refreshes the snapshot read by get_queue_size()/print_status().
+    void publish_queue_state();
+    // Strand only: fails all queued completions and empties queue_.
+    void clear_queue();
     void queue_train(const std::shared_ptr<train>& _train);
     void update_last_departure();
     bool ensure_connected(const boost::system::error_code& _error);
@@ -132,7 +140,11 @@ protected:
     std::atomic<connecting_timer_state_e> connecting_timer_state_;
     std::atomic<uint32_t> connecting_timeout_;
 
-    // send data
+    // When false, no message to this remote can be delayed by nPDU timings, so send()
+    // skips the train and appends straight to queue_.
+    bool npdu_enabled_;
+
+    // send data, owned by strand_
     std::shared_ptr<train> train_;
     std::map<std::chrono::steady_clock::time_point, std::deque<std::shared_ptr<train>>> dispatched_trains_;
     boost::asio::steady_timer dispatch_timer_;
@@ -142,7 +154,11 @@ protected:
     std::deque<std::pair<buffer_sequence_ptr_t, uint32_t>> queue_;
     std::size_t queue_size_;
 
-    mutable std::recursive_mutex mutex_;
+    // Snapshot of the strand-owned send state for readers on other threads.
+    std::atomic<std::size_t> published_queue_entries_;
+    std::atomic<std::size_t> published_queue_bytes_;
+    // Bytes accepted by send() whose enqueue handler has not yet run on the strand.
+    std::atomic<std::size_t> reserved_bytes_;
 
     std::atomic<bool> was_not_connected_;
 
@@ -156,6 +172,8 @@ private:
     virtual std::uint32_t get_max_allowed_reconnects() const = 0;
     virtual void max_allowed_reconnects_reached() = 0;
     void send_segments(const tp::tp_split_messages_t& _segments, std::uint32_t _separation_time);
+    void board_train(const buffer_sequence_ptr_t& _sequence, std::uint32_t _size, std::chrono::steady_clock::time_point _now);
+    void enqueue(const buffer_sequence_ptr_t& _sequence);
 
     void schedule_train();
 

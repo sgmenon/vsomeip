@@ -59,6 +59,7 @@ tcp_client_endpoint_impl::tcp_client_endpoint_impl(const std::shared_ptr<endpoin
 
     this->max_message_size_ = _configuration->get_max_message_size_reliable(_remote.address().to_string(), _remote.port());
     this->queue_limit_ = _configuration->get_endpoint_queue_limit(_remote.address().to_string(), _remote.port());
+    this->npdu_enabled_ = _configuration->has_npdu_timing_requests(_remote.address().to_string(), _remote.port());
 }
 
 tcp_client_endpoint_impl::~tcp_client_endpoint_impl() {
@@ -78,7 +79,7 @@ bool tcp_client_endpoint_impl::is_local() const {
 }
 
 void tcp_client_endpoint_impl::start() {
-    boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+    boost::asio::dispatch(strand_, [self = shared_from_this()] { self->connect(); });
 }
 
 void tcp_client_endpoint_impl::restart(bool _force) {
@@ -106,30 +107,25 @@ void tcp_client_endpoint_impl::restart(bool _force) {
         self->state_ = cei_state_e::CONNECTING;
         self->was_not_connected_ = true;
         self->reconnect_counter_ = 0;
-        {
-            std::scoped_lock<std::recursive_mutex> its_lock(self->mutex_);
-            for (const auto& q : self->queue_) {
-                service_t its_service(0);
-                method_t its_method(0);
-                client_t its_client(0);
-                session_t its_session(0);
-                if (q.first) {
-                    q.first->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
-                    q.first->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
-                    q.first->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
-                    q.first->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
-                }
-                VSOMEIP_WARNING << "tce::restart: dropping message: "
-                                << "remote:" << self->get_address_port_remote() << " (" << std::hex << std::setfill('0') << std::setw(4)
-                                << its_client << "): [" << std::setw(4) << its_service << "." << std::setw(4) << its_method << "."
-                                << std::setw(4) << its_session << "]"
-                                << " size: " << std::dec << q.first->size();
+        for (const auto& q : self->queue_) {
+            service_t its_service(0);
+            method_t its_method(0);
+            client_t its_client(0);
+            session_t its_session(0);
+            if (q.first) {
+                q.first->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
+                q.first->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
+                q.first->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
+                q.first->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
             }
-            fail_queue_completions(self->queue_);
-            self->queue_.clear();
-            self->queue_size_ = 0;
-            self->is_sending_ = false;
+            VSOMEIP_WARNING << "tce::restart: dropping message: "
+                            << "remote:" << self->get_address_port_remote() << " (" << std::hex << std::setfill('0') << std::setw(4)
+                            << its_client << "): [" << std::setw(4) << its_service << "." << std::setw(4) << its_method << "."
+                            << std::setw(4) << its_session << "]"
+                            << " size: " << std::dec << q.first->size();
         }
+        self->clear_queue();
+        self->is_sending_ = false;
         VSOMEIP_WARNING << "tce::restart: local: " << address_port_local << " remote: " << self->get_address_port_remote();
         self->start_connect_timer();
     };
@@ -257,7 +253,7 @@ void tcp_client_endpoint_impl::connect() {
                         VSOMEIP_WARNING << "tce::" << __func__ << ":connecting to: local:" << this->get_address_port_local()
                                         << " remote: " << this->get_address_port_remote();
                         // don't connect on bind error to avoid using a random port
-                        boost::asio::post(strand_, std::bind(&client_endpoint_impl::connect_cbk, shared_from_this(), its_bind_error));
+                        boost::asio::post(strand_, [self = shared_from_this(), its_bind_error] { self->connect_cbk(its_bind_error); });
                     } catch (const std::exception& e) {
                         VSOMEIP_ERROR << "tcp_client_endpoint_impl::connect: " << e.what() << " local: " << get_address_port_local()
                                       << " remote:" << get_address_port_remote();
@@ -284,9 +280,9 @@ void tcp_client_endpoint_impl::connect() {
         aborted_restart_count_ = 0;
         VSOMEIP_WARNING << "tce::" << __func__ << ":connecting to: local:" << this->get_address_port_local()
                         << " remote: " << this->get_address_port_remote();
-        socket_->async_connect(
-                remote_,
-                strand_.wrap(std::bind(&tcp_client_endpoint_base_impl::cancel_and_connect_cbk, shared_from_this(), std::placeholders::_1)));
+        socket_->async_connect(remote_, strand_.wrap([self = shared_from_this()](const boost::system::error_code& _error) {
+            self->cancel_and_connect_cbk(_error);
+        }));
     } else {
         VSOMEIP_WARNING << "tce::" << __func__ << ": could not connect "
                         << "(" << its_error.value() << "): " << its_error.message();
@@ -298,7 +294,7 @@ void tcp_client_endpoint_impl::connect() {
         if (operations_cancelled != 0) {
             VSOMEIP_WARNING << "tce::" << __func__ << "Error opening socket: (" << its_error.message()
                             << "): conneting to local:" << this->get_address_port_local() << " remote: " << this->get_address_port_remote();
-            boost::asio::post(strand_, std::bind(&tcp_client_endpoint_base_impl::connect_cbk, shared_from_this(), its_error));
+            boost::asio::post(strand_, [self = shared_from_this(), its_error] { self->connect_cbk(its_error); });
         }
     }
 }
@@ -346,9 +342,10 @@ void tcp_client_endpoint_impl::receive(message_buffer_ptr_t _recv_buffer, std::s
             return;
         }
         socket_->async_receive(boost::asio::buffer(&(*_recv_buffer)[_recv_buffer_size], buffer_size),
-                               strand_.wrap(std::bind(&tcp_client_endpoint_impl::receive_cbk,
-                                                      std::dynamic_pointer_cast<tcp_client_endpoint_impl>(shared_from_this()),
-                                                      std::placeholders::_1, std::placeholders::_2, _recv_buffer, _recv_buffer_size)));
+                               strand_.wrap([self = std::dynamic_pointer_cast<tcp_client_endpoint_impl>(shared_from_this()), _recv_buffer,
+                                             _recv_buffer_size](const boost::system::error_code& _error, std::size_t _bytes) {
+                                   self->receive_cbk(_error, _bytes, _recv_buffer, _recv_buffer_size);
+                               }));
     }
 }
 
@@ -768,10 +765,7 @@ void tcp_client_endpoint_impl::handle_recv_buffer_exception(const std::exception
     }
     VSOMEIP_ERROR << its_message.str();
     _recv_buffer->clear();
-    {
-        std::scoped_lock<std::recursive_mutex> its_lock(mutex_);
-        sending_blocked_ = true;
-    }
+    sending_blocked_ = true;
     {
         std::scoped_lock its_lock{connect_timer_mutex_};
         connect_timer_.cancel();
@@ -792,14 +786,9 @@ void tcp_client_endpoint_impl::handle_recv_buffer_exception(const std::exception
 }
 
 void tcp_client_endpoint_impl::print_status() {
-    std::size_t its_data_size(0);
-    std::size_t its_queue_size(0);
+    const std::size_t its_queue_size(published_queue_entries_);
+    const std::size_t its_data_size(published_queue_bytes_);
     std::size_t its_receive_buffer_capacity(0);
-    {
-        std::scoped_lock<std::recursive_mutex> its_lock(mutex_);
-        its_queue_size = queue_.size();
-        its_data_size = queue_size_;
-    }
     std::string local;
     {
         std::scoped_lock its_lock{socket_mutex_};
@@ -819,7 +808,6 @@ void tcp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
                                         const buffer_sequence_ptr_t& _sent_msg) {
     (void)_bytes;
 
-    std::unique_lock<std::recursive_mutex> its_lock(mutex_);
     sent_timer_.cancel();
 
     if (!_error) {
@@ -827,6 +815,7 @@ void tcp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
             auto its_sequence = queue_.front().first;
             queue_size_ -= its_sequence->size();
             queue_.pop_front();
+            publish_queue_state();
             if (its_sequence) {
                 its_sequence->complete(true);
             }
@@ -851,13 +840,7 @@ void tcp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
 
         if (_error == boost::asio::error::operation_aborted) {
             // endpoint was stopped
-            for (auto& its_entry : queue_) {
-                if (its_entry.first) {
-                    its_entry.first->complete(false);
-                }
-            }
-            queue_.clear();
-            queue_size_ = 0;
+            clear_queue();
             shutdown_and_close_socket(false, false);
         } else {
             service_t its_service(0);
@@ -870,14 +853,12 @@ void tcp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
                 _sent_msg->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
                 _sent_msg->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
             }
-            // Capture queue statistics for the log below before releasing mutex_.
+            // Capture queue statistics before restart() drops the queue.
             const std::size_t its_queue_size = queue_.size();
             const std::size_t its_queue_data_size = queue_size_;
             if (state_ == cei_state_e::CONNECTING) {
                 VSOMEIP_WARNING << "tce::send_cbk endpoint is already restarting:" << get_remote_information();
             } else {
-                // Release mutex_ before on_disconnect() to avoid lock-order-inversion
-                its_lock.unlock();
                 std::shared_ptr<endpoint_host> its_host = endpoint_host_.lock();
                 if (its_host) {
                     its_host->on_disconnect(shared_from_this());
@@ -906,9 +887,7 @@ void tcp_client_endpoint_impl::wait_until_sent(const boost::system::error_code& 
         // and therefore its part of its normal execution path.
         VSOMEIP_WARNING << "tce::" << __func__ << "::  (" << _error.value() << ") message: " << _error.message();
     }
-    std::unique_lock<std::recursive_mutex> its_lock(mutex_);
     if (!is_sending_ || !_error) {
-        its_lock.unlock();
         if (!_error)
             VSOMEIP_WARNING << __func__ << ": Maximum wait time for send operation exceeded for tce.";
 
@@ -918,8 +897,8 @@ void tcp_client_endpoint_impl::wait_until_sent(const boost::system::error_code& 
     } else {
         std::chrono::milliseconds its_timeout(VSOMEIP_MAX_TCP_SENT_WAIT_TIME);
         sent_timer_.expires_after(its_timeout);
-        sent_timer_.async_wait(std::bind(&tcp_client_endpoint_impl::wait_until_sent,
-                                         std::dynamic_pointer_cast<tcp_client_endpoint_impl>(shared_from_this()), std::placeholders::_1));
+        sent_timer_.async_wait(strand_.wrap([self = std::dynamic_pointer_cast<tcp_client_endpoint_impl>(shared_from_this())](
+                                                    const boost::system::error_code& _error) { self->wait_until_sent(_error); }));
     }
 }
 

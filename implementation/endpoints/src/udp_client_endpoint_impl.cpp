@@ -27,11 +27,12 @@ udp_client_endpoint_impl::udp_client_endpoint_impl(const std::shared_ptr<endpoin
                                                    const std::shared_ptr<configuration>& _configuration) :
     udp_client_endpoint_base_impl(_endpoint_host, _routing_host, _local, _remote, _io, _configuration), remote_address_(_remote.address()),
     remote_port_(_remote.port()), udp_receive_buffer_size_(_configuration->get_udp_receive_buffer_size()),
-    tp_reassembler_(std::make_shared<tp::tp_reassembler>(_configuration->get_max_message_size_unreliable(), _io)) {
+    tp_reassembler_(std::make_shared<tp::tp_reassembler>(_configuration->get_max_message_size_unreliable(), _io)), separation_timer_(_io) {
     is_supporting_someip_tp_ = true;
 
     this->max_message_size_ = VSOMEIP_MAX_UDP_MESSAGE_SIZE;
     this->queue_limit_ = _configuration->get_endpoint_queue_limit(_remote.address().to_string(), _remote.port());
+    this->npdu_enabled_ = _configuration->has_npdu_timing_requests(_remote.address().to_string(), _remote.port());
 }
 
 udp_client_endpoint_impl::~udp_client_endpoint_impl() {
@@ -140,7 +141,7 @@ void udp_client_endpoint_impl::connect() {
 
                 try {
                     // don't connect on bind error to avoid using a random port
-                    boost::asio::post(strand_, std::bind(&client_endpoint_impl::connect_cbk, shared_from_this(), its_bind_error));
+                    boost::asio::post(strand_, [self = shared_from_this(), its_bind_error] { self->connect_cbk(its_bind_error); });
                 } catch (const std::exception& e) {
                     VSOMEIP_ERROR << "udp_client_endpoint_impl::connect: " << e.what() << " remote:" << get_address_port_remote();
                 }
@@ -162,11 +163,11 @@ void udp_client_endpoint_impl::connect() {
 
         state_ = cei_state_e::CONNECTING;
         socket_->async_connect(
-                remote_, strand_.wrap(std::bind(&udp_client_endpoint_base_impl::connect_cbk, shared_from_this(), std::placeholders::_1)));
+                remote_, strand_.wrap([self = shared_from_this()](const boost::system::error_code& _error) { self->connect_cbk(_error); }));
     } else {
         VSOMEIP_WARNING << "udp_client_endpoint::connect: Error opening socket: " << its_error.message()
                         << " remote:" << get_address_port_remote();
-        boost::asio::post(strand_, std::bind(&udp_client_endpoint_base_impl::connect_cbk, shared_from_this(), its_error));
+        boost::asio::post(strand_, [self = shared_from_this(), its_error] { self->connect_cbk(its_error); });
     }
 }
 
@@ -175,29 +176,57 @@ void udp_client_endpoint_impl::start() {
 }
 
 void udp_client_endpoint_impl::restart(bool _force) {
-    if (!_force && state_ == cei_state_e::CONNECTING) {
-        return;
-    }
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        fail_queue_completions(queue_);
-        queue_.clear();
-    }
-    std::string local;
-    {
-        std::lock_guard<std::mutex> its_lock(socket_mutex_);
-        local = get_address_port_local();
-    }
-    was_not_connected_ = true;
-    is_sending_ = false;
-    reconnect_counter_ = 0;
-    VSOMEIP_WARNING << "uce::restart: local: " << local << " remote: " << get_address_port_remote();
-    shutdown_and_close_socket(false, false);
-    state_ = cei_state_e::CONNECTING;
-    start_connect_timer();
+    auto self = std::dynamic_pointer_cast<udp_client_endpoint_impl>(shared_from_this());
+    boost::asio::dispatch(strand_, [self, _force] {
+        if (!_force && self->state_ == cei_state_e::CONNECTING) {
+            return;
+        }
+        self->separation_pending_.reset();
+        self->separation_timer_.cancel();
+        self->clear_queue();
+        std::string local;
+        {
+            std::lock_guard<std::mutex> its_lock(self->socket_mutex_);
+            local = self->get_address_port_local();
+        }
+        self->was_not_connected_ = true;
+        self->is_sending_ = false;
+        self->reconnect_counter_ = 0;
+        VSOMEIP_WARNING << "uce::restart: local: " << local << " remote: " << self->get_address_port_remote();
+        self->shutdown_and_close_socket(false, false);
+        self->state_ = cei_state_e::CONNECTING;
+        self->start_connect_timer();
+    });
 }
 
 void udp_client_endpoint_impl::send_queued(std::pair<buffer_sequence_ptr_t, uint32_t>& _entry) {
+
+    // SOME/IP-TP separation time: wait on the strand instead of blocking the I/O thread.
+    if (_entry.second > 0 && last_sent_ != std::chrono::steady_clock::time_point()) {
+        const auto its_due = last_sent_ + std::chrono::microseconds(_entry.second);
+        if (its_due > std::chrono::steady_clock::now()) {
+            separation_pending_ = _entry.first;
+            separation_timer_.expires_at(its_due);
+            separation_timer_.async_wait(strand_.wrap([self = std::dynamic_pointer_cast<udp_client_endpoint_impl>(shared_from_this()),
+                                                       _entry](const boost::system::error_code& _error) {
+                if (self->separation_pending_ != _entry.first) {
+                    return; // superseded by restart()
+                }
+                self->separation_pending_.reset();
+                if (!_error && !self->queue_.empty() && self->queue_.front().first == _entry.first) {
+                    self->send_queued_now(_entry);
+                    return;
+                }
+                // The entry was dropped (e.g. by stop()) while waiting, so this send chain ends here.
+                self->is_sending_ = false;
+            }));
+            return;
+        }
+    }
+    send_queued_now(_entry);
+}
+
+void udp_client_endpoint_impl::send_queued_now(const std::pair<buffer_sequence_ptr_t, uint32_t>& _entry) {
 
 #if 0
     std::stringstream msg;
@@ -208,27 +237,14 @@ void udp_client_endpoint_impl::send_queued(std::pair<buffer_sequence_ptr_t, uint
             << static_cast<int>((*_entry.first)[i]) << " ";
     VSOMEIP_INFO << msg.str();
 #endif
-    {
-        std::lock_guard<std::mutex> its_last_sent_lock(last_sent_mutex_);
-        std::lock_guard<std::mutex> its_socket_lock(socket_mutex_);
+    last_sent_ = _entry.second > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 
-        // Check whether we need to wait (SOME/IP-TP separation time)
-        if (_entry.second > 0) {
-            if (last_sent_ != std::chrono::steady_clock::time_point()) {
-                const auto its_elapsed =
-                        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - last_sent_).count();
-                if (_entry.second > its_elapsed)
-                    std::this_thread::sleep_for(std::chrono::microseconds(_entry.second - its_elapsed));
-            }
-            last_sent_ = std::chrono::steady_clock::now();
-        } else {
-            last_sent_ = std::chrono::steady_clock::time_point();
-        }
-        // Send
-        socket_->async_send(_entry.first->buffers(),
-                            std::bind(&udp_client_endpoint_base_impl::send_cbk, shared_from_this(), std::placeholders::_1,
-                                      std::placeholders::_2, _entry.first));
-    }
+    std::lock_guard<std::mutex> its_socket_lock(socket_mutex_);
+    socket_->async_send(_entry.first->buffers(),
+                        strand_.wrap([self = shared_from_this(), its_sequence = _entry.first](const boost::system::error_code& _error,
+                                                                                              std::size_t _bytes) {
+                            self->send_cbk(_error, _bytes, its_sequence);
+                        }));
 }
 
 void udp_client_endpoint_impl::get_configured_times_from_endpoint(service_t _service, method_t _method,
@@ -245,9 +261,10 @@ void udp_client_endpoint_impl::receive() {
     }
     message_buffer_ptr_t its_buffer = std::make_shared<message_buffer_t>(VSOMEIP_MAX_UDP_MESSAGE_SIZE);
     socket_->async_receive_from(boost::asio::buffer(*its_buffer), const_cast<endpoint_type&>(remote_),
-                                strand_.wrap(std::bind(&udp_client_endpoint_impl::receive_cbk,
-                                                       std::dynamic_pointer_cast<udp_client_endpoint_impl>(shared_from_this()),
-                                                       std::placeholders::_1, std::placeholders::_2, its_buffer)));
+                                strand_.wrap([self = std::dynamic_pointer_cast<udp_client_endpoint_impl>(shared_from_this()),
+                                              its_buffer](const boost::system::error_code& _error, std::size_t _bytes) {
+                                    self->receive_cbk(_error, _bytes, its_buffer);
+                                }));
 }
 
 bool udp_client_endpoint_impl::get_remote_address(boost::asio::ip::address& _address) const {
@@ -385,13 +402,8 @@ std::string udp_client_endpoint_impl::get_address_port_local() const {
 }
 
 void udp_client_endpoint_impl::print_status() {
-    std::size_t its_data_size(0);
-    std::size_t its_queue_size(0);
-    {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-        its_queue_size = queue_.size();
-        its_data_size = queue_size_;
-    }
+    const std::size_t its_queue_size(published_queue_entries_);
+    const std::size_t its_data_size(published_queue_bytes_);
     std::string local;
     {
         std::lock_guard<std::mutex> its_lock(socket_mutex_);
@@ -410,11 +422,11 @@ void udp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
                                         const buffer_sequence_ptr_t& _sent_msg) {
     (void)_bytes;
     if (!_error) {
-        std::lock_guard<std::recursive_mutex> its_lock(mutex_);
         if (queue_.size() > 0) {
             auto its_sequence = queue_.front().first;
             queue_size_ -= its_sequence->size();
             queue_.pop_front();
+            publish_queue_state();
             if (its_sequence) {
                 its_sequence->complete(true);
             }
@@ -434,72 +446,46 @@ void udp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
         }
         return;
     } else if (_error == boost::asio::error::broken_pipe) {
-        bool stopping(false);
-        {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            stopping = sending_blocked_;
-            if (stopping) {
-                for (auto& its_entry : queue_) {
-                    if (its_entry.first) {
-                        its_entry.first->complete(false);
-                    }
-                }
-                queue_.clear();
-                queue_size_ = 0;
-            } else {
-                service_t its_service(0);
-                method_t its_method(0);
-                client_t its_client(0);
-                session_t its_session(0);
-                if (_sent_msg && _sent_msg->size() > VSOMEIP_SESSION_POS_MAX) {
-                    _sent_msg->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
-                    _sent_msg->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
-                    _sent_msg->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
-                    _sent_msg->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
-                }
-                VSOMEIP_WARNING << "uce::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value() << ") "
-                                << get_remote_information() << " " << std::dec << queue_.size() << " " << std::dec << queue_size_ << " ("
-                                << std::hex << std::setfill('0') << std::setw(4) << its_client << "): [" << std::setw(4) << its_service
-                                << "." << std::setw(4) << its_method << "." << std::setw(4) << its_session << "]";
+        const bool stopping = sending_blocked_;
+        if (stopping) {
+            clear_queue();
+        } else {
+            service_t its_service(0);
+            method_t its_method(0);
+            client_t its_client(0);
+            session_t its_session(0);
+            if (_sent_msg && _sent_msg->size() > VSOMEIP_SESSION_POS_MAX) {
+                _sent_msg->read_uint16_be(VSOMEIP_SERVICE_POS_MIN, its_service);
+                _sent_msg->read_uint16_be(VSOMEIP_METHOD_POS_MIN, its_method);
+                _sent_msg->read_uint16_be(VSOMEIP_CLIENT_POS_MIN, its_client);
+                _sent_msg->read_uint16_be(VSOMEIP_SESSION_POS_MIN, its_session);
             }
+            VSOMEIP_WARNING << "uce::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value() << ") "
+                            << get_remote_information() << " " << std::dec << queue_.size() << " " << std::dec << queue_size_ << " ("
+                            << std::hex << std::setfill('0') << std::setw(4) << its_client << "): [" << std::setw(4) << its_service << "."
+                            << std::setw(4) << its_method << "." << std::setw(4) << its_session << "]";
         }
         if (!stopping) {
             print_status();
         }
         was_not_connected_ = true;
         shutdown_and_close_socket(true, true);
-        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+        boost::asio::dispatch(strand_, [self = shared_from_this()] { self->connect(); });
     } else if (_error == boost::asio::error::not_connected || _error == boost::asio::error::bad_descriptor
                || _error == boost::asio::error::no_permission) {
         if (_error == boost::asio::error::no_permission) {
             VSOMEIP_WARNING << "uce::send_cbk received error: " << _error.message() << " (" << std::dec << _error.value() << ") "
                             << get_remote_information();
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            for (auto& its_entry : queue_) {
-                if (its_entry.first) {
-                    its_entry.first->complete(false);
-                }
-            }
-            queue_.clear();
-            queue_size_ = 0;
+            clear_queue();
         }
         was_not_connected_ = true;
         shutdown_and_close_socket(true, true);
-        boost::asio::dispatch(strand_, std::bind(&client_endpoint_impl::connect, this->shared_from_this()));
+        boost::asio::dispatch(strand_, [self = shared_from_this()] { self->connect(); });
     } else if (_error == boost::asio::error::operation_aborted) {
         VSOMEIP_WARNING << "uce::send_cbk received error: " << _error.message();
         // endpoint was stopped
         sending_blocked_ = true;
-        {
-            std::lock_guard<std::recursive_mutex> its_lock(mutex_);
-            for (auto& its_entry : queue_) {
-                if (its_entry.first) {
-                    its_entry.first->complete(false);
-                }
-            }
-            queue_.clear();
-            queue_size_ = 0;
-        }
+        clear_queue();
         shutdown_and_close_socket(false, false);
     } else {
         if (state_ == cei_state_e::CONNECTING) {
@@ -531,7 +517,6 @@ void udp_client_endpoint_impl::send_cbk(boost::system::error_code const& _error,
         print_status();
     }
 
-    std::lock_guard<std::recursive_mutex> its_lock(mutex_);
     is_sending_ = false;
 }
 

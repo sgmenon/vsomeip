@@ -103,6 +103,9 @@ public:
     virtual void get_configured_timing_responses(service_t _service, const std::string& _ip_service, std::uint16_t _port_service,
                                                  method_t _method, std::chrono::nanoseconds* _debounce_time,
                                                  std::chrono::nanoseconds* _max_retention_time) const = 0;
+    // True if any request sent to _ip_target:_port_target may be delayed for nPDU batching,
+    // i.e. the default or a service specific debounce/retention time is non-zero.
+    virtual bool has_npdu_timing_requests(const std::string& _ip_target, std::uint16_t _port_target) const = 0;
 
     virtual bool is_someip(service_t _service, instance_t _instance) const = 0;
 
