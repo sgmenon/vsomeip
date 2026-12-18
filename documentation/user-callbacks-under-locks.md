@@ -290,13 +290,3 @@ can't make that promise today. Getting there is mostly mechanical: copy
 out, unlock, call. The only parts that need real design are the two SD
 message locks (E) and the subscribe/unsubscribe ordering in B. Both are
 better expressed as explicit state than as long-held mutexes.
-
-## 8. Suggested order
-
-| Order | Item                                                              | Size                        |
-| ----- | ----------------------------------------------------------------- | --------------------------- |
-| 1     | A. Routing-ready handler outside `on_state_change_mutex_`         | Done                        |
-| 2     | C. Security handlers outside their lock; mutex made non-recursive | Done                        |
-| 3     | B. Release `update_remote_subscription_mutex_` before forwarding  | Small–medium                |
-| 4     | D. Acceptance and reboot handlers outside the SD message locks    | Small                       |
-| 5     | Narrow the SD `on_message` locks (fixes the rest of B, D, E)      | Medium; needs network tests |
