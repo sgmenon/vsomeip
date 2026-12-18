@@ -1,0 +1,36 @@
+{
+    "unicast":"127.0.0.1",
+    "logging":
+    {
+        "level":"trace",
+        "console":"true"
+    },
+    "applications" :
+    [
+        {
+            "name" : "routing_ready_router",
+            "id" : "0x3500"
+        }
+    ],
+    "routing" :
+    {
+        "host": {
+            "name": "routing_ready_router",
+            "unicast": "127.0.0.1",
+            "port": "8998"
+        },
+        "guests": {
+            "unicast": "127.0.0.1",
+            "ports": [
+                {
+                    "first": "9000",
+                    "last": "65535"
+                }
+            ]
+        }
+    },
+    "service-discovery" :
+    {
+        "enable" : "false"
+    }
+}

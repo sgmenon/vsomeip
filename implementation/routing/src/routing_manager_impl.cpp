@@ -427,6 +427,9 @@ void routing_manager_impl::start() {
     netlink_connector_->start();
 #else
     start_ip_routing();
+    if (routing_ready_handler_) {
+        routing_ready_handler_();
+    }
 #endif
 
     if (stub_)
@@ -1628,7 +1631,7 @@ void routing_manager_impl::on_availability(service_t _service, instance_t _insta
             // remote service
             if (VSOMEIP_ROUTING_CLIENT == its_local_client) {
                 static const ttl_t configured_ttl(configuration_->get_sd_ttl());
-                std::scoped_lock its_lock{discovery_->get_subscribed_mutex(), pending_subscription_mutex_};
+                std::scoped_lock its_lock{pending_subscription_mutex_};
                 for (auto& ps : pending_subscriptions_) {
                     if (ps.service_ == _service && ps.instance_ == _instance && ps.major_ == _major) {
                         auto its_info = find_eventgroup(_service, _instance, ps.eventgroup_);
@@ -3122,8 +3125,11 @@ void routing_manager_impl::on_remote_subscribe(std::shared_ptr<remote_subscripti
             _callback(_subscription);
         } else if (!its_added.empty()) { // new clients for a selective subscription
             const client_t its_offering_client = find_local_client(its_service, its_instance);
-            send_subscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_added,
-                              _subscription->get_id());
+            remote_subscription_forwards_.emplace_back([this, its_offering_client, its_service, its_instance, its_eventgroup, its_major,
+                                                        its_added, its_id = _subscription->get_id()] {
+                send_subscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_added, its_id);
+            });
+            run_remote_subscription_forwards(its_update_lock);
         } else { // identical subscription is not yet processed
             std::stringstream its_warning;
             its_warning << "rmi::" << __func__ << ": A remote subscription is already pending [" << std::hex << std::setfill('0')
@@ -3158,8 +3164,11 @@ void routing_manager_impl::on_remote_subscribe(std::shared_ptr<remote_subscripti
         auto its_id_inner = its_eventgroupinfo->add_remote_subscription(_subscription);
 
         const client_t its_offering_client = find_local_client(its_service, its_instance);
-        send_subscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, _subscription->get_clients(),
-                          its_id_inner);
+        remote_subscription_forwards_.emplace_back([this, its_offering_client, its_service, its_instance, its_eventgroup, its_major,
+                                                    its_clients = _subscription->get_clients(), its_id_inner] {
+            send_subscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_clients, its_id_inner);
+        });
+        run_remote_subscription_forwards(its_update_lock);
     }
     _subscription->clear_destiny();
 }
@@ -3196,8 +3205,32 @@ void routing_manager_impl::on_remote_unsubscribe(std::shared_ptr<remote_subscrip
 
     if (its_result) {
         const client_t its_offering_client = find_local_client(its_service, its_instance);
-        send_unsubscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_removed, its_id);
+        remote_subscription_forwards_.emplace_back(
+                [this, its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_removed, its_id] {
+                    send_unsubscription(its_offering_client, its_service, its_instance, its_eventgroup, its_major, its_removed, its_id);
+                });
+        run_remote_subscription_forwards(its_update_lock);
     }
+}
+
+void routing_manager_impl::run_remote_subscription_forwards(std::unique_lock<std::mutex>& _update_lock) {
+    if (is_forwarding_remote_subscriptions_) {
+        // The thread already forwarding runs ours after the ones queued before it.
+        return;
+    }
+    is_forwarding_remote_subscriptions_ = true;
+    while (!remote_subscription_forwards_.empty()) {
+        auto its_forward = std::move(remote_subscription_forwards_.front());
+        remote_subscription_forwards_.pop_front();
+        _update_lock.unlock();
+        try {
+            its_forward();
+        } catch (const std::exception& e) {
+            VSOMEIP_ERROR << "rmi::" << __func__ << ": " << e.what();
+        }
+        _update_lock.lock();
+    }
+    is_forwarding_remote_subscriptions_ = false;
 }
 
 void routing_manager_impl::on_subscribe_ack_with_multicast(service_t _service, instance_t _instance,
@@ -3489,7 +3522,12 @@ std::chrono::steady_clock::time_point routing_manager_impl::expire_subscriptions
                                   << std::hex << std::setfill('0') << std::setw(4) << its_service << "." << std::setw(4) << its_instance
                                   << "." << std::setw(4) << its_eventgroup << "]";
                 }
-                send_expired_subscription(its_offering_client, its_service, its_instance, its_eventgroup, s.second, s.first->get_id());
+                remote_subscription_forwards_.emplace_back([this, its_offering_client, its_service, its_instance, its_eventgroup,
+                                                            its_removed = s.second, its_subscription_id = s.first->get_id()] {
+                    send_expired_subscription(its_offering_client, its_service, its_instance, its_eventgroup, its_removed,
+                                              its_subscription_id);
+                });
+                run_remote_subscription_forwards(its_update_lock);
             }
 
             if (s.first->get_unreliable()) {
@@ -4054,6 +4092,7 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
     };
 
     bool switch_to_resumed = false;
+    bool has_started_ip_routing = false;
 
     {
         std::scoped_lock its_lock(on_state_change_mutex_);
@@ -4076,6 +4115,7 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
         if (is_external_routing_ready()) {
             if (!routing_running_) {
                 start_ip_routing();
+                has_started_ip_routing = true;
             }
 
             auto its_routing_state{get_routing_state()};
@@ -4087,6 +4127,10 @@ void routing_manager_impl::on_net_interface_or_route_state_changed(bool _is_inte
         }
     }
 
+    if (has_started_ip_routing && routing_ready_handler_) {
+        routing_ready_handler_();
+    }
+
     if (switch_to_resumed) {
         set_routing_state(routing_state_e::RS_RESUMED);
     }
@@ -4096,10 +4140,6 @@ void routing_manager_impl::start_ip_routing() {
 #if defined(_WIN32) || defined(__QNX__)
     if_state_running_ = true;
 #endif
-
-    if (routing_ready_handler_) {
-        routing_ready_handler_();
-    }
 
     if (discovery_) {
         if (!is_suspended()) {

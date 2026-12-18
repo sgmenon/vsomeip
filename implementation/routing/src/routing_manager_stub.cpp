@@ -2035,8 +2035,19 @@ void routing_manager_stub::get_requester_policies(uid_t _uid, gid_t _gid, std::s
 void routing_manager_stub::add_pending_security_update_handler(pending_security_update_id_t _id,
                                                                const security_update_handler_t& _handler) {
 
-    std::scoped_lock<std::recursive_mutex> its_lock(security_update_handlers_mutex_);
+    std::scoped_lock its_lock(security_update_handlers_mutex_);
     security_update_handlers_[_id] = _handler;
+}
+
+security_update_handler_t routing_manager_stub::take_pending_security_update_handler(pending_security_update_id_t _id) {
+    std::scoped_lock its_lock(security_update_handlers_mutex_);
+    const auto found_handler = security_update_handlers_.find(_id);
+    if (found_handler == security_update_handlers_.end()) {
+        return nullptr;
+    }
+    auto its_handler = std::move(found_handler->second);
+    security_update_handlers_.erase(found_handler);
+    return its_handler;
 }
 
 void routing_manager_stub::add_pending_security_update_timer(pending_security_update_id_t _id) {
@@ -2142,11 +2153,8 @@ void routing_manager_stub::on_security_update_timeout(const boost::system::error
         }
 
         // call handler with error on timeout or with SUCCESS if missing clients are not connected
-        std::scoped_lock<std::recursive_mutex> its_lock(security_update_handlers_mutex_);
-        const auto found_handler = security_update_handlers_.find(_id);
-        if (found_handler != security_update_handlers_.end()) {
-            found_handler->second(its_state);
-            security_update_handlers_.erase(found_handler);
+        if (auto its_handler = take_pending_security_update_handler(_id)) {
+            its_handler(its_state);
         } else {
             VSOMEIP_WARNING << __func__ << ": Callback not found for security update / removal with ID: 0x" << std::hex << _id;
         }
@@ -2340,22 +2348,17 @@ void routing_manager_stub::on_security_update_response(pending_security_update_i
             }
 
             // call handler
-            {
-                std::scoped_lock<std::recursive_mutex> its_lock(security_update_handlers_mutex_);
-                auto found_handler = security_update_handlers_.find(_id);
-                if (found_handler != security_update_handlers_.end()) {
-                    found_handler->second(security_update_state_e::SU_SUCCESS);
-                    security_update_handlers_.erase(found_handler);
-                    VSOMEIP_INFO << __func__
-                                 << ": Received all responses for "
-                                    "security update/removal ID: 0x"
-                                 << std::hex << _id;
-                } else {
-                    VSOMEIP_WARNING << __func__
-                                    << ": Received all responses "
-                                       "for security update/removal ID: 0x"
-                                    << std::hex << _id << " but didn't find handler";
-                }
+            if (auto its_handler = take_pending_security_update_handler(_id)) {
+                its_handler(security_update_state_e::SU_SUCCESS);
+                VSOMEIP_INFO << __func__
+                             << ": Received all responses for "
+                                "security update/removal ID: 0x"
+                             << std::hex << _id;
+            } else {
+                VSOMEIP_WARNING << __func__
+                                << ": Received all responses "
+                                   "for security update/removal ID: 0x"
+                                << std::hex << _id << " but didn't find handler";
             }
         }
     }

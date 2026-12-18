@@ -20,6 +20,9 @@ app::~app() {
     if (!result) {
         return false;
     }
+    if (routing_ready_handler_) {
+        app_->register_routing_ready_handler(routing_ready_handler_);
+    }
     app_->register_state_handler(std::bind(&app::on_state, this, std::placeholders::_1));
     app_->register_message_handler(vsomeip::ANY_SERVICE, vsomeip::ANY_INSTANCE, vsomeip::ANY_METHOD,
                                    std::bind(&app::on_message, this, std::placeholders::_1));
@@ -29,6 +32,10 @@ app::~app() {
 
     runner_ = std::thread([this] { app_->start(); });
     return true;
+}
+
+void app::set_routing_ready_handler(vsomeip::routing_ready_handler_t _handler) {
+    routing_ready_handler_ = std::move(_handler);
 }
 
 void app::stop() {
