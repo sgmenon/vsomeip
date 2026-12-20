@@ -164,6 +164,14 @@ void routing_manager_client::stop() {
         request_debounce_timer_.cancel();
     }
 
+    // Peers drop the connection they receive from us on once the one they send to us on is lost, so
+    // ours are closed before the receiver to let the messages queued on them through.
+    for (const auto client : ep_mgr_->get_connected_clients()) {
+        if (client != VSOMEIP_ROUTING_CLIENT) {
+            remove_local(client, true, false);
+        }
+    }
+
     {
         std::scoped_lock its_receiver_lock(receiver_mutex_);
         if (receiver_) {
@@ -179,12 +187,6 @@ void routing_manager_client::stop() {
     }
     if (its_sender) {
         its_sender->stop(false);
-    }
-
-    for (const auto client : ep_mgr_->get_connected_clients()) {
-        if (client != VSOMEIP_ROUTING_CLIENT) {
-            remove_local(client, true, false);
-        }
     }
 }
 

@@ -79,8 +79,12 @@ void fake_tcp_socket_handle::close() {
 
 void fake_tcp_socket_handle::shutdown() {
     TEST_LOG << "[fake-socket] calling shutdown on: " << socket_id_;
+    std::shared_ptr<socket_manager> sm;
+    socket_id id;
     auto remote = [&]() -> std::shared_ptr<fake_tcp_socket_handle> {
         auto const lock = std::scoped_lock(mtx_);
+        sm = socket_manager_.lock();
+        id = socket_id_;
         auto remote = connected_socket_.lock();
         connected_socket_ = {};
         protocol_type_ = std::nullopt;
@@ -92,6 +96,14 @@ void fake_tcp_socket_handle::shutdown() {
         return remote;
     }();
     if (remote) {
+        if (sm) {
+            auto const remote_app = remote->get_app_name();
+            if (id.role_ == socket_role::sender) {
+                sm->on_close(id.app_name_, remote_app);
+            } else {
+                sm->on_close(remote_app, id.app_name_);
+            }
+        }
         remote->inner_close();
     }
 }

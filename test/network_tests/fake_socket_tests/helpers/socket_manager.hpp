@@ -160,6 +160,18 @@ public:
     [[nodiscard]] bool ignore_broken_pipe(fake_tcp_socket_handle const& _handle);
 
     /**
+     * Waits for either side to close the _later_from -> _later_to connection.
+     * @return true, if the _first_from -> _first_to connection was closed before that.
+     **/
+    [[nodiscard]] bool closed_before(std::string const& _first_from, std::string const& _first_to, std::string const& _later_from,
+                                     std::string const& _later_to, std::chrono::milliseconds _timeout = std::chrono::seconds(3));
+
+    /**
+     * Called by a fake_tcp_socket_handle when it closes the _from -> _to connection.
+     **/
+    void on_close(std::string const& _from, std::string const& _to);
+
+    /**
      * associates a fake_tcp_socket_handle to a io_context and therefore to an app_name.
      **/
     void add_socket(std::weak_ptr<fake_tcp_socket_handle> _state, boost::asio::io_context* _io);
@@ -221,6 +233,7 @@ private:
     std::condition_variable connectable_cv_;
     std::condition_variable connection_cv_;
     std::atomic<fd_t> next_fd_{1};
+    attribute_recorder<std::pair<std::string, std::string>> closed_connections_;
     std::map<fd_t, std::weak_ptr<fake_tcp_socket_handle>> fd_to_handle_;
     std::map<fd_t, std::weak_ptr<fake_tcp_acceptor_handle>> fd_to_acceptor_states_;
     std::map<boost::asio::ip::tcp::endpoint, std::weak_ptr<fake_tcp_acceptor_handle>> ep_to_acceptor_states_;

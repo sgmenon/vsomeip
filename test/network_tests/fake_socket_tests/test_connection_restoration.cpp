@@ -166,6 +166,21 @@ TEST_F(test_client_helper, request_reply_with_sub) {
     EXPECT_TRUE(client_->message_record_.wait_for(expected_reply_));
 }
 
+// The client drops the connection it receives from the server on once the one it sends to the server
+// on is lost, so a stopping server has to close the connection carrying its replies first.
+TEST_F(test_client_helper, server_closes_its_outbound_connection_first_when_stopping) {
+    start_apps();
+
+    client_->request_service(service_instance_);
+    answer_requests_with({0x2, 0x3});
+    ASSERT_TRUE(client_->availability_record_.wait_for(service_availability::available(service_instance_)));
+    client_->send_request(request_);
+    ASSERT_TRUE(client_->message_record_.wait_for(expected_reply_));
+
+    stop_client(server_name_);
+    EXPECT_TRUE(closed_before(server_name_, client_name_, client_name_, server_name_));
+}
+
 TEST_F(test_client_helper, request_reply_routingd) {
     /// another boring request-reply, but this time the server is routingd
 
