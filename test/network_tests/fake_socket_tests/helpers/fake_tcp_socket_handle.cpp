@@ -108,6 +108,13 @@ void fake_tcp_socket_handle::shutdown() {
     }
 }
 
+void fake_tcp_socket_handle::shutdown_receive() {
+    auto const lock = std::scoped_lock(mtx_);
+    TEST_LOG << "[fake-socket] calling shutdown_receive on: " << socket_id_;
+    is_receive_shut_down_ = true;
+    update_reception();
+}
+
 [[nodiscard]] bool fake_tcp_socket_handle::bind(boost::asio::ip::tcp::endpoint const& _ep) {
     TEST_LOG << "[fake-socket] calling bind on: " << socket_id_ << " with: " << _ep;
     auto sm = [&]() -> std::shared_ptr<socket_manager> {
@@ -170,7 +177,7 @@ void fake_tcp_socket_handle::inner_close() {
     // (any usage through connected_socket_ could only work via a race condition
     // and should be avoided).
     connected_socket_ = {};
-    if (ignore_inner_close_) {
+    if (ignore_inner_close_ || is_receive_shut_down_) {
         TEST_LOG << "[fake-socket] inner_close has no effect on: " << socket_id_;
         return;
     }
@@ -286,7 +293,7 @@ void fake_tcp_socket_handle::async_receive(boost::asio::mutable_buffer _buffer, 
         boost::asio::post(io_, [ec = *stashed_ec_, handler = std::move(_handler)] { handler(ec, 0); });
         stashed_ec_ = std::nullopt;
     }
-    if (auto remote = connected_socket_.lock(); !remote) {
+    if (auto remote = connected_socket_.lock(); !remote && !is_receive_shut_down_) {
         TEST_LOG << "[fake-socket] Error on: " << socket_id_ << ", no connection to read from";
         boost::asio::post(io_, [handler = std::move(_handler)] { handler(boost::asio::error::connection_reset, 0); });
         return;
@@ -328,6 +335,12 @@ void fake_tcp_socket_handle::update_reception() {
     }
     auto const len = std::min(receptor_->buffer_.size(), input_data_.size());
     if (len == 0) {
+        if (is_receive_shut_down_) {
+            // Not eof: asio's misc category is compared by address, and libvsomeip3.so has its own copy of it,
+            // so an eof created here does not match boost::asio::error::eof in the library.
+            boost::asio::post(io_, [handler = std::move(receptor_->handler_)] { handler(boost::asio::error::connection_reset, 0); });
+            receptor_ = std::nullopt;
+        }
         return;
     }
     if (receptor_->buffer_.size() < input_data_.size()) {

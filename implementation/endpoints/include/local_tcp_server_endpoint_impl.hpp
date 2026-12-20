@@ -89,6 +89,8 @@ private:
 
         void start();
         void stop();
+        // Lets the receive loop read what has arrived already, it then ends with eof and closes the connection.
+        void shutdown_receive();
 
         void send_queued(const buffer_sequence_ptr_t& _sequence);
 

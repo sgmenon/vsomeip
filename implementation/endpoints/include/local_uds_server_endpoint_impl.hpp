@@ -82,6 +82,8 @@ private:
 
         void start();
         void stop();
+        // Lets the receive loop read what has arrived already, it then ends with eof and closes the connection.
+        void shutdown_receive();
 
         void send_queued(const buffer_sequence_ptr_t& _sequence);
 
@@ -154,7 +156,7 @@ private:
 private:
     void init_helper(const endpoint_type& _local, boost::system::error_code& _error);
     void add_connection(const client_t& _client, const std::shared_ptr<connection>& _connection);
-    void remove_connection(const client_t& _client);
+    void remove_connection(const client_t& _client, connection* _connection);
     void accept_cbk(connection::ptr _connection, boost::system::error_code const& _error);
     std::string get_remote_information(const target_data_iterator_type _queue_iterator) const;
     std::string get_remote_information(const endpoint_type& _remote) const;

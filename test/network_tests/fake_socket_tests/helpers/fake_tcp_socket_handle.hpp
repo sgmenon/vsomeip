@@ -94,6 +94,13 @@ struct fake_tcp_socket_handle : std::enable_shared_from_this<fake_tcp_socket_han
     void shutdown();
 
     /**
+     * Lets the buffered input still be received, then completes the reception with connection_reset.
+     * A close of the connected socket no longer resets the reception.
+     * Used by the fake_tcp_socket.
+     **/
+    void shutdown_receive();
+
+    /**
      * sets the local_endpoint
      * Used by the fake_tcp_socket.
      **/
@@ -199,6 +206,7 @@ private:
 
     bool ignore_inner_close_{false};
     bool delay_processing_{false};
+    bool is_receive_shut_down_{false};
     socket_id socket_id_;
     boost::asio::io_context& io_;
     std::weak_ptr<socket_manager> socket_manager_;
