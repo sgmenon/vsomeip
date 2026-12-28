@@ -38,11 +38,13 @@ public:
     VSOMEIP_EXPORT void unload_library(void* _handle);
 
 private:
-    void add_plugin(const std::shared_ptr<plugin>& _plugin, const std::string& _name);
+    std::shared_ptr<plugin> add_plugin(std::shared_ptr<plugin> _plugin, const std::string& _name, void* _handle);
 
     std::map<plugin_type_e, std::map<std::string, std::shared_ptr<plugin>>> plugins_;
     std::map<plugin_type_e, std::map<std::string, void*>> handles_;
-    std::recursive_mutex plugins_mutex_;
+    // Guards plugins_ and handles_ only. Never hold while running plugin code:
+    // dlopen/dlclose (static constructors/destructors), the init symbol, or plugin construction/destruction.
+    std::mutex plugins_mutex_;
 
     static std::shared_ptr<plugin_manager_impl> the_plugin_manager__;
 };

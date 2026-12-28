@@ -6,6 +6,8 @@
 #include "socket_manager.hpp"
 #include "test_logging.hpp"
 
+#include <algorithm>
+
 std::string connection_name(std::string const& _from, std::string const& _to) {
     return _from + "_to_" + _to;
 }
@@ -491,6 +493,27 @@ void socket_manager::clear_command_record(std::string const& _from, std::string 
     if (auto to = weak_to.lock(); to) {
         to->received_command_record_.clear();
     }
+}
+
+[[nodiscard]] bool socket_manager::closed_before(std::string const& _first_from, std::string const& _first_to,
+                                                 std::string const& _later_from, std::string const& _later_to,
+                                                 std::chrono::milliseconds _timeout) {
+    auto const first = std::pair{_first_from, _first_to};
+    auto const later = std::pair{_later_from, _later_to};
+    bool is_first_earlier{false};
+    std::ignore = closed_connections_.wait_for(
+            [&](auto const& _record) {
+                auto const it = std::find(_record.begin(), _record.end(), later);
+                is_first_earlier = std::find(_record.begin(), it, first) != it;
+                return it != _record.end();
+            },
+            _timeout);
+    return is_first_earlier;
+}
+
+void socket_manager::on_close(std::string const& _from, std::string const& _to) {
+    TEST_LOG << "[socket-manager] closed: " << _from << " -> " << _to;
+    closed_connections_.record({_from, _to});
 }
 
 [[nodiscard]] bool socket_manager::wait_for_command(std::string const& _from, std::string const& _to, protocol::id_e _id,

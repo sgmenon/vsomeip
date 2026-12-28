@@ -166,6 +166,48 @@ TEST_F(test_client_helper, request_reply_with_sub) {
     EXPECT_TRUE(client_->message_record_.wait_for(expected_reply_));
 }
 
+// The client drops the connection it receives from the server on once the one it sends to the server
+// on is lost, so a stopping server has to close the connection carrying its replies first.
+TEST_F(test_client_helper, server_closes_its_outbound_connection_first_when_stopping) {
+    start_apps();
+
+    client_->request_service(service_instance_);
+    answer_requests_with({0x2, 0x3});
+    ASSERT_TRUE(client_->availability_record_.wait_for(service_availability::available(service_instance_)));
+    client_->send_request(request_);
+    ASSERT_TRUE(client_->message_record_.wait_for(expected_reply_));
+
+    stop_client(server_name_);
+    EXPECT_TRUE(closed_before(server_name_, client_name_, client_name_, server_name_));
+}
+
+// The client drops the connection from the server when the one to the server breaks, but reads what
+// the server has sent on it before.
+TEST_F(test_client_helper, reply_is_read_when_the_connection_to_the_server_breaks) {
+    start_apps();
+
+    client_->request_service(service_instance_);
+    answer_requests_with({0x2, 0x3});
+    ASSERT_TRUE(client_->availability_record_.wait_for(service_availability::available(service_instance_)));
+    client_->send_request(request_);
+    ASSERT_TRUE(client_->message_record_.wait_for(expected_reply_));
+
+    ASSERT_TRUE(delay_message_processing(server_name_, client_name_, true));
+    clear_command_record(server_name_, client_name_);
+    client_->send_request(request_);
+    ASSERT_TRUE(wait_for_command(server_name_, client_name_, protocol::id_e::SEND_ID));
+
+    clear_command_record(client_name_, routingmanager_name_);
+    ASSERT_TRUE(disconnect(client_name_, boost::asio::error::connection_reset, server_name_, boost::asio::error::eof));
+    // the client requests the service again after it has dropped the connection from the server
+    ASSERT_TRUE(wait_for_command(client_name_, routingmanager_name_, protocol::id_e::REQUEST_SERVICE_ID));
+    ASSERT_TRUE(delay_message_processing(server_name_, client_name_, false));
+
+    auto its_second_reply = expected_reply_;
+    its_second_reply.client_session_.session_ = 2;
+    EXPECT_TRUE(client_->message_record_.wait_for(its_second_reply));
+}
+
 TEST_F(test_client_helper, request_reply_routingd) {
     /// another boring request-reply, but this time the server is routingd
 

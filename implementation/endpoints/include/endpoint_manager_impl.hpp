@@ -98,9 +98,11 @@ private:
     void process_multicast_options();
 
     bool is_used_endpoint(endpoint* const _endpoint) const;
+    bool remove_instance_multicast_unlocked(service_t _service, instance_t _instance);
 
 private:
-    mutable std::recursive_mutex endpoint_mutex_;
+    // Never hold while calling endpoint start/stop or routing manager callbacks.
+    mutable std::mutex endpoint_mutex_;
     // Client endpoints for remote services
     std::map<service_t, std::map<instance_t, std::map<bool, std::shared_ptr<endpoint_definition>>>> remote_service_info_;
 

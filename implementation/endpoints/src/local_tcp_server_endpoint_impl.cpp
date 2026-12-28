@@ -465,6 +465,14 @@ void local_tcp_server_endpoint_impl::connection::stop() {
     }
 }
 
+void local_tcp_server_endpoint_impl::connection::shutdown_receive() {
+    std::scoped_lock its_lock{socket_mutex_};
+    if (socket_->is_open()) {
+        boost::system::error_code its_error;
+        socket_->shutdown(tcp_socket::shutdown_receive, its_error);
+    }
+}
+
 void local_tcp_server_endpoint_impl::connection::send_queued(const buffer_sequence_ptr_t& _sequence) {
 
     std::shared_ptr<local_tcp_server_endpoint_impl> its_server(server_.lock());
@@ -514,7 +522,12 @@ void local_tcp_server_endpoint_impl::disconnect_from(const client_t _client) {
     if (connections_.find(_client) == connections_.end()) {
         return;
     }
-    connections_.at(_client)->stop();
+    // the routing endpoint releases the client id when the receive is aborted
+    if (is_routing_endpoint_) {
+        connections_.at(_client)->stop();
+    } else {
+        connections_.at(_client)->shutdown_receive();
+    }
     connections_.erase(_client);
 }
 

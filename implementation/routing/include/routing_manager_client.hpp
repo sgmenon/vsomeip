@@ -99,6 +99,8 @@ public:
     void send_get_offered_services_info(client_t _client, offer_type_e _offer_type);
 
 private:
+    std::shared_ptr<endpoint> get_sender() const;
+
     void assign_client();
     void register_application();
     void deregister_application();
@@ -212,7 +214,8 @@ private:
     bool keepalive_is_alive_;
     std::mutex keepalive_mutex_;
 
-    mutable std::recursive_mutex sender_mutex_;
+    // Guards only the sender_ pointer. Copy it out and release; never hold across a call on the endpoint.
+    mutable std::mutex sender_mutex_;
     std::shared_ptr<endpoint> sender_; // --> stub
 
     mutable std::mutex receiver_mutex_;

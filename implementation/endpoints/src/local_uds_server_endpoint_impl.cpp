@@ -219,10 +219,12 @@ void local_uds_server_endpoint_impl::add_connection(const client_t& _client, con
     connections_[_client] = _connection;
 }
 
-void local_uds_server_endpoint_impl::remove_connection(const client_t& _client) {
+void local_uds_server_endpoint_impl::remove_connection(const client_t& _client, connection* _connection) {
 
     std::scoped_lock its_lock{connections_mutex_};
-    connections_.erase(_client);
+    if (auto its_itr = connections_.find(_client); its_itr != connections_.end() && its_itr->second.get() == _connection) {
+        connections_.erase(its_itr);
+    }
 }
 
 void local_uds_server_endpoint_impl::accept_cbk(connection::ptr _connection, boost::system::error_code const& _error) {
@@ -454,6 +456,14 @@ void local_uds_server_endpoint_impl::connection::stop() {
     }
 }
 
+void local_uds_server_endpoint_impl::connection::shutdown_receive() {
+    std::scoped_lock its_lock{socket_mutex_};
+    if (socket_.is_open()) {
+        boost::system::error_code its_error;
+        socket_.shutdown(socket_type::shutdown_receive, its_error);
+    }
+}
+
 void local_uds_server_endpoint_impl::connection::send_queued(const buffer_sequence_ptr_t& _sequence) {
 
     std::shared_ptr<local_uds_server_endpoint_impl> its_server(server_.lock());
@@ -502,7 +512,12 @@ void local_uds_server_endpoint_impl::disconnect_from(const client_t _client) {
     if (connections_.find(_client) == connections_.end()) {
         return;
     }
-    connections_.at(_client)->stop();
+    // the routing endpoint releases the client id when the receive is aborted
+    if (is_routing_endpoint_) {
+        connections_.at(_client)->stop();
+    } else {
+        connections_.at(_client)->shutdown_receive();
+    }
     connections_.erase(_client);
 }
 
@@ -677,7 +692,7 @@ void local_uds_server_endpoint_impl::connection::receive_cbk(boost::system::erro
                                             << " received client credentials from client 0x" << its_client
                                             << " which violates the security policy : uid/gid=" << std::dec << sec_client_.user << "/"
                                             << sec_client_.group;
-                            its_server->remove_connection(its_client);
+                            its_server->remove_connection(its_client, this);
                             utility::release_client_id(its_config->get_network(), its_client);
                             stop();
                             return;
@@ -747,7 +762,7 @@ void local_uds_server_endpoint_impl::connection::receive_cbk(boost::system::erro
         partial_message_watchdog_.disarm();
         shutdown_and_close();
         if (bound_client_ != VSOMEIP_CLIENT_UNSET) {
-            its_server->remove_connection(bound_client_);
+            its_server->remove_connection(bound_client_, this);
             its_server->configuration_->get_policy_manager()->remove_client_to_sec_client_mapping(bound_client_);
         }
     } else {
@@ -869,7 +884,7 @@ void local_uds_server_endpoint_impl::connection::handle_recv_buffer_exception(co
     if (bound_client_ != VSOMEIP_CLIENT_UNSET) {
         std::shared_ptr<local_uds_server_endpoint_impl> its_server = server_.lock();
         if (its_server) {
-            its_server->remove_connection(bound_client_);
+            its_server->remove_connection(bound_client_, this);
         }
     }
 }

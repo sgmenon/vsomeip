@@ -8,8 +8,6 @@
 #include <signal.h>
 #include <unistd.h>
 #include <thread>
-#include <condition_variable>
-#include <mutex>
 #include <iostream>
 
 #include <vsomeip/vsomeip.hpp>
@@ -22,38 +20,40 @@
 static std::shared_ptr<vsomeip::application> its_application;
 
 #ifndef VSOMEIP_ENABLE_SIGNAL_HANDLING
-static vsomeip::routing_state_e routing_state = vsomeip::routing_state_e::RS_RUNNING;
-static bool stop_application = false;
-static bool stop_sighandler = false;
-static std::condition_variable_any sighandler_condition;
-static std::recursive_mutex sighandler_mutex;
-#endif
-
-#ifndef VSOMEIP_ENABLE_SIGNAL_HANDLING
 /*
- * Handle signal to stop the daemon
+ * Consume signals synchronously until asked to stop the daemon.
+ * main() blocks them in every thread, so they are only ever delivered here.
  */
-void routingmanagerd_stop(int _signal) {
-    // Do not log messages in signal handler as this can cause deadlock in boost logger
-    switch (_signal) {
-    case SIGINT:
-    case SIGTERM:
-        stop_application = true;
-        break;
+void routingmanagerd_handle_signals() {
+    sigset_t its_signals;
+    sigemptyset(&its_signals);
+    sigaddset(&its_signals, SIGINT);
+    sigaddset(&its_signals, SIGTERM);
+    sigaddset(&its_signals, SIGUSR1);
+    sigaddset(&its_signals, SIGUSR2);
 
-    case SIGUSR1:
-        routing_state = vsomeip::routing_state_e::RS_SUSPENDED;
-        break;
+    while (true) {
+        int its_signal(0);
+        if (sigwait(&its_signals, &its_signal) != 0) {
+            continue;
+        }
 
-    case SIGUSR2:
-        routing_state = vsomeip::routing_state_e::RS_RESUMED;
-        break;
+        auto its_routing_state{vsomeip::routing_state_e::RS_UNKNOWN};
+        switch (its_signal) {
+        case SIGUSR1:
+            its_routing_state = vsomeip::routing_state_e::RS_SUSPENDED;
+            break;
+        case SIGUSR2:
+            its_routing_state = vsomeip::routing_state_e::RS_RESUMED;
+            break;
+        default:
+            its_application->stop();
+            return;
+        }
 
-    default:;
-    };
-
-    std::unique_lock<std::recursive_mutex> its_lock(sighandler_mutex);
-    sighandler_condition.notify_one();
+        VSOMEIP_INFO << "Received signal for setting routing_state to: 0x" << std::hex << static_cast<int>(its_routing_state);
+        its_application->set_routing_state(its_routing_state);
+    }
 }
 #endif
 
@@ -74,75 +74,25 @@ int routingmanagerd_process(bool _is_quiet) {
         return -1;
     }
 
-    // Create the application object, and initialize it before sighandler thread starts
+    // Create the application object, and initialize it before signals are handled
     its_application = its_runtime->create_application("routingmanagerd");
     if (!its_application->init()) {
         return -1;
     }
 
-#ifndef VSOMEIP_ENABLE_SIGNAL_HANDLING
-    std::thread sighandler_thread([]() {
-        // Unblock signals for this thread only
-        sigset_t handler_mask;
-        sigemptyset(&handler_mask);
-        sigaddset(&handler_mask, SIGUSR1);
-        sigaddset(&handler_mask, SIGUSR2);
-        sigaddset(&handler_mask, SIGTERM);
-        sigaddset(&handler_mask, SIGINT);
-        sigaddset(&handler_mask, SIGSEGV);
-        sigaddset(&handler_mask, SIGABRT);
-        pthread_sigmask(SIG_UNBLOCK, &handler_mask, NULL);
-
-        // Handle the following signals
-        signal(SIGINT, routingmanagerd_stop);
-        signal(SIGTERM, routingmanagerd_stop);
-        signal(SIGUSR1, routingmanagerd_stop);
-        signal(SIGUSR2, routingmanagerd_stop);
-
-        while (!stop_sighandler) {
-            std::unique_lock<std::recursive_mutex> its_lock(sighandler_mutex);
-            sighandler_condition.wait(its_lock);
-            if (stop_application) {
-                its_application->stop();
-                return;
-            } else if (routing_state == vsomeip::routing_state_e::RS_RESUMED || routing_state == vsomeip::routing_state_e::RS_SUSPENDED) {
-                VSOMEIP_INFO << "Received signal for setting routing_state to: 0x" << std::hex << static_cast<int>(routing_state);
-                its_application->set_routing_state(routing_state);
-            }
-        }
-    });
-#endif
-
-    if (its_application->is_routing()) {
-        its_application->start();
-#ifndef VSOMEIP_ENABLE_SIGNAL_HANDLING
-        if (std::this_thread::get_id() != sighandler_thread.get_id()) {
-            if (sighandler_thread.joinable()) {
-                sighandler_thread.join();
-            }
-        } else {
-            sighandler_thread.detach();
-        }
-#endif
-        return 0;
+    if (!its_application->is_routing()) {
+        VSOMEIP_ERROR << "routingmanagerd has not been configured as routing - abort";
+        return -1;
     }
-    VSOMEIP_ERROR << "routingmanagerd has not been configured as routing - abort";
 
 #ifndef VSOMEIP_ENABLE_SIGNAL_HANDLING
-    {
-        std::unique_lock<std::recursive_mutex> its_lock(sighandler_mutex);
-        stop_sighandler = true;
-        sighandler_condition.notify_one();
-    }
-    if (std::this_thread::get_id() != sighandler_thread.get_id()) {
-        if (sighandler_thread.joinable()) {
-            sighandler_thread.join();
-        }
-    } else {
-        sighandler_thread.detach();
-    }
+    std::thread its_application_thread([] { its_application->start(); });
+    routingmanagerd_handle_signals();
+    its_application_thread.join();
+#else
+    its_application->start();
 #endif
-    return -1;
+    return 0;
 }
 
 /*

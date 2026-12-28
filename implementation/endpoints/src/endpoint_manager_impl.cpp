@@ -75,7 +75,7 @@ std::shared_ptr<endpoint> endpoint_manager_impl::find_or_create_remote_client(se
     std::shared_ptr<endpoint> its_endpoint;
     bool start_endpoint(false);
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         its_endpoint = find_remote_client(_service, _instance, _reliable);
         if (!its_endpoint) {
             its_endpoint = create_remote_client(_service, _instance, _reliable);
@@ -101,7 +101,7 @@ void endpoint_manager_impl::find_or_create_remote_client(service_t _service, ins
     bool start_reliable_endpoint(false);
     bool start_unreliable_endpoint(false);
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         its_reliable_endpoint = find_remote_client(_service, _instance, true);
         if (!its_reliable_endpoint) {
             its_reliable_endpoint = create_remote_client(_service, _instance, true);
@@ -139,7 +139,7 @@ void endpoint_manager_impl::is_remote_service_known(service_t _service, instance
         _drop_offer = true;
     };
 
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     auto found_service = remote_service_info_.find(_service);
     if (found_service != remote_service_info_.end()) {
         auto found_instance = found_service->second.find(_instance);
@@ -173,7 +173,7 @@ void endpoint_manager_impl::add_remote_service_info(service_t _service, instance
     std::shared_ptr<endpoint> its_endpoint;
     bool must_report(false);
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         remote_service_info_[_service][_instance][_ep_definition->is_reliable()] = _ep_definition;
 
         if (_ep_definition->is_reliable()) {
@@ -198,7 +198,7 @@ void endpoint_manager_impl::add_remote_service_info(service_t _service, instance
     std::shared_ptr<endpoint> its_reliable, its_unreliable;
     bool must_report(false);
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         remote_service_info_[_service][_instance][false] = _ep_definition_unreliable;
         remote_service_info_[_service][_instance][true] = _ep_definition_reliable;
 
@@ -221,7 +221,7 @@ void endpoint_manager_impl::add_remote_service_info(service_t _service, instance
 }
 
 void endpoint_manager_impl::clear_remote_service_info(service_t _service, instance_t _instance, bool _reliable) {
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     const auto found_service = remote_service_info_.find(_service);
     if (found_service != remote_service_info_.end()) {
         const auto found_instance = found_service->second.find(_instance);
@@ -251,7 +251,7 @@ std::shared_ptr<endpoint> endpoint_manager_impl::create_server_endpoint(uint16_t
     boost::asio::ip::address its_unicast{configuration_->get_unicast_address()};
     const std::string its_unicast_str{its_unicast.to_string()};
 
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::unique_lock<std::mutex> its_lock(endpoint_mutex_);
     if (_start) {
         if (_reliable) {
             bool its_magic_cookies_enabled = configuration_->has_enabled_magic_cookies(its_unicast_str, _port)
@@ -281,6 +281,7 @@ std::shared_ptr<endpoint> endpoint_manager_impl::create_server_endpoint(uint16_t
 
     if (its_server_endpoint) {
         server_endpoints_[_port][_reliable] = its_server_endpoint;
+        its_lock.unlock();
         if (!rtmgr->is_suspended()) {
             its_server_endpoint->start();
         }
@@ -294,7 +295,7 @@ std::shared_ptr<endpoint> endpoint_manager_impl::create_server_endpoint(uint16_t
 
 std::shared_ptr<endpoint> endpoint_manager_impl::find_server_endpoint(uint16_t _port, bool _reliable) const {
     std::shared_ptr<endpoint> its_endpoint;
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     auto found_port = server_endpoints_.find(_port);
     if (found_port != server_endpoints_.end()) {
         auto found_endpoint = found_port->second.find(_reliable);
@@ -316,7 +317,7 @@ std::shared_ptr<endpoint> endpoint_manager_impl::find_or_create_server_endpoint(
         _is_found = true;
     }
     if (its_endpoint) {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         if (!_is_multicast) {
             service_instances_[_service][its_endpoint.get()] = _instance;
         }
@@ -328,7 +329,7 @@ bool endpoint_manager_impl::remove_server_endpoint(uint16_t _port, bool _reliabl
 
     std::shared_ptr<endpoint> its_endpoint;
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         auto found_port = server_endpoints_.find(_port);
         if (found_port != server_endpoints_.end()) {
             auto found_reliable = found_port->second.find(_reliable);
@@ -339,7 +340,7 @@ bool endpoint_manager_impl::remove_server_endpoint(uint16_t _port, bool _reliabl
     }
 
     if (!is_used_endpoint(its_endpoint.get())) {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         auto found_port = server_endpoints_.find(_port);
         if (found_port != server_endpoints_.end()) {
             if (found_port->second.erase(_reliable)) {
@@ -365,7 +366,7 @@ void endpoint_manager_impl::clear_client_endpoints(service_t _service, instance_
     bool other_services_reachable_through_endpoint(false);
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         // Clear client endpoints for remote services (generic and specific ones)
         const auto found_service = remote_services_.find(_service);
         if (found_service != remote_services_.end()) {
@@ -464,7 +465,7 @@ void endpoint_manager_impl::find_or_create_multicast_endpoint(service_t _service
                                                               const boost::asio::ip::address& _address, uint16_t _port) {
     bool is_known_multicast(false);
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         const auto found_service = multicast_info_.find(_service);
         if (found_service != multicast_info_.end()) {
             const auto found_instance = found_service->second.find(_instance);
@@ -486,14 +487,14 @@ void endpoint_manager_impl::find_or_create_multicast_endpoint(service_t _service
         // Only save multicast info if we created a new endpoint
         // to be able to delete the new endpoint
         // as soon as the instance stops offering its service
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         std::shared_ptr<endpoint_definition> endpoint_def = endpoint_definition::get(_address, _port, false, _service, _instance);
         multicast_info_[_service][_instance] = endpoint_def;
     }
 
     if (its_endpoint) {
         if (!is_known_multicast) {
-            std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+            std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
             service_instances_multicast_[_service][_sender] = _instance;
         }
 
@@ -510,7 +511,7 @@ void endpoint_manager_impl::clear_multicast_endpoints(service_t _service, instan
     std::string its_address;
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         // Clear multicast info and endpoint and multicast instance (remote service)
         if (multicast_info_.find(_service) != multicast_info_.end()) {
             if (multicast_info_[_service].find(_instance) != multicast_info_[_service].end()) {
@@ -531,7 +532,7 @@ void endpoint_manager_impl::clear_multicast_endpoints(service_t _service, instan
                 if (0 >= multicast_info_[_service].size()) {
                     multicast_info_.erase(_service);
                 }
-                (void)remove_instance_multicast(_service, _instance);
+                (void)remove_instance_multicast_unlocked(_service, _instance);
             }
         }
     }
@@ -547,7 +548,7 @@ void endpoint_manager_impl::clear_multicast_endpoints(service_t _service, instan
 
 bool endpoint_manager_impl::supports_selective(service_t _service, instance_t _instance) const {
     bool supports_selective(false);
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     const auto its_service = remote_service_info_.find(_service);
     if (its_service != remote_service_info_.end()) {
         const auto its_instance = its_service->second.find(_instance);
@@ -760,7 +761,7 @@ bool endpoint_manager_impl::create_routing_root(std::shared_ptr<endpoint>& _root
 
 instance_t endpoint_manager_impl::find_instance(service_t _service, endpoint* const _endpoint) const {
     instance_t its_instance = ANY_INSTANCE;
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     auto found_service = service_instances_.find(_service);
     if (found_service != service_instances_.end()) {
         auto found_endpoint = found_service->second.find(_endpoint);
@@ -773,7 +774,7 @@ instance_t endpoint_manager_impl::find_instance(service_t _service, endpoint* co
 
 instance_t endpoint_manager_impl::find_instance_multicast(service_t _service, const boost::asio::ip::address& _sender) const {
     instance_t its_instance = ANY_INSTANCE;
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
     auto found_service = service_instances_multicast_.find(_service);
     if (found_service != service_instances_multicast_.end()) {
         auto found_sender = found_service->second.find(_sender);
@@ -786,7 +787,7 @@ instance_t endpoint_manager_impl::find_instance_multicast(service_t _service, co
 
 bool endpoint_manager_impl::remove_instance(service_t _service, endpoint* const _endpoint) {
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         auto found_service = service_instances_.find(_service);
         if (found_service != service_instances_.end()) {
             if (found_service->second.erase(_endpoint)) {
@@ -800,7 +801,11 @@ bool endpoint_manager_impl::remove_instance(service_t _service, endpoint* const 
 }
 
 bool endpoint_manager_impl::remove_instance_multicast(service_t _service, instance_t _instance) {
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
+    return remove_instance_multicast_unlocked(_service, _instance);
+}
+
+bool endpoint_manager_impl::remove_instance_multicast_unlocked(service_t _service, instance_t _instance) {
     auto found_service = service_instances_multicast_.find(_service);
     if (found_service != service_instances_multicast_.end()) {
         for (auto& its_sender : found_service->second) {
@@ -836,7 +841,7 @@ void endpoint_manager_impl::on_connect(std::shared_ptr<endpoint> _endpoint) {
     std::forward_list<struct service_info> services_to_report_;
     {
         const bool endpoint_is_reliable = _endpoint->is_reliable();
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         for (auto& its_service : remote_services_) {
             for (auto& its_instance : its_service.second) {
                 auto found_endpoint = its_instance.second.find(endpoint_is_reliable);
@@ -870,34 +875,44 @@ void endpoint_manager_impl::on_connect(std::shared_ptr<endpoint> _endpoint) {
 
 void endpoint_manager_impl::on_disconnect(std::shared_ptr<endpoint> _endpoint) {
     // Is called when endpoint->connect fails!
-    std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
-    for (auto& its_service : remote_services_) {
-        for (auto& its_instance : its_service.second) {
-            const bool is_reliable = _endpoint->is_reliable();
-            auto found_endpoint = its_instance.second.find(is_reliable);
-            if (found_endpoint != its_instance.second.end()) {
-                if (found_endpoint->second == _endpoint) {
+    struct service_info {
+        service_t service_id_;
+        instance_t instance_id_;
+        major_version_t major_;
+        minor_version_t minor_;
+    };
+
+    const bool is_reliable = _endpoint->is_reliable();
+    std::vector<service_info> services_to_report;
+    {
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
+        for (auto& its_service : remote_services_) {
+            for (auto& its_instance : its_service.second) {
+                auto found_endpoint = its_instance.second.find(is_reliable);
+                if (found_endpoint != its_instance.second.end() && found_endpoint->second == _endpoint) {
                     std::shared_ptr<serviceinfo> its_info(rm_->find_service(its_service.first, its_instance.first));
                     if (!its_info) {
                         return;
                     }
-                    if (!is_reliable) {
-                        static_cast<routing_manager_impl*>(rm_)->on_availability(its_service.first, its_instance.first,
-                                                                                 availability_state_e::AS_UNAVAILABLE,
-                                                                                 its_info->get_major(), its_info->get_minor());
-                    }
-                    static_cast<routing_manager_impl*>(rm_)->service_endpoint_disconnected(
-                            its_service.first, its_instance.first, its_info->get_major(), its_info->get_minor(), _endpoint);
+                    services_to_report.push_back({its_service.first, its_instance.first, its_info->get_major(), its_info->get_minor()});
                 }
             }
         }
+    }
+
+    auto its_rm = static_cast<routing_manager_impl*>(rm_);
+    for (const auto& s : services_to_report) {
+        if (!is_reliable) {
+            its_rm->on_availability(s.service_id_, s.instance_id_, availability_state_e::AS_UNAVAILABLE, s.major_, s.minor_);
+        }
+        its_rm->service_endpoint_disconnected(s.service_id_, s.instance_id_, s.major_, s.minor_, _endpoint);
     }
 }
 
 bool endpoint_manager_impl::on_bind_error(std::shared_ptr<endpoint> _endpoint, const boost::asio::ip::address& _remote_address,
                                           std::uint16_t _remote_port, uint16_t& _local_port) {
 
-    std::lock_guard<std::recursive_mutex> its_ep_lock(endpoint_mutex_);
+    std::lock_guard<std::mutex> its_ep_lock(endpoint_mutex_);
     for (auto& its_service : remote_services_) {
         for (auto& its_instance : its_service.second) {
             const bool is_reliable = _endpoint->is_reliable();
@@ -1114,7 +1129,7 @@ void endpoint_manager_impl::log_client_states() const {
     std::vector<std::pair<std::tuple<boost::asio::ip::address, uint16_t, bool>, size_t>> its_client_queue_sizes;
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         its_client_endpoints = client_endpoints_;
     }
 
@@ -1249,7 +1264,7 @@ void endpoint_manager_impl::process_multicast_options() {
 bool endpoint_manager_impl::is_used_endpoint(endpoint* const _endpoint) const {
 
     {
-        std::lock_guard<std::recursive_mutex> its_lock(endpoint_mutex_);
+        std::lock_guard<std::mutex> its_lock(endpoint_mutex_);
         // Do we still use the endpoint to offer a service instance?
         for (const auto& si : service_instances_)
             if (si.second.find(_endpoint) != si.second.end())
@@ -1274,6 +1289,7 @@ void endpoint_manager_impl::suspend() {
     const uint16_t sd_port = configuration_->is_sd_enabled() ? configuration_->get_sd_port() : uint16_t{0};
 
     {
+        std::scoped_lock its_lock{endpoint_mutex_};
         for (const auto& [its_port, protocols] : server_endpoints_) {
             if (sd_port != 0 && its_port == sd_port) {
                 continue;

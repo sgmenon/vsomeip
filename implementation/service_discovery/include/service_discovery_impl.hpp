@@ -60,7 +60,6 @@ public:
     virtual ~service_discovery_impl();
 
     boost::asio::io_context& get_io();
-    std::recursive_mutex& get_subscribed_mutex();
 
     void init();
     void start();
@@ -127,6 +126,10 @@ private:
         bool sd_acceptance_required_;
         bool accept_entries_;
     };
+
+    // Returns whether a reboot of the sender was detected. Caller must hold check_ttl_mutex_.
+    bool process_message(const std::shared_ptr<message_impl>& _message, const boost::asio::ip::address& _sender, bool _is_multicast,
+                         sd_acceptance_state_t& _accept_state);
 
     void process_serviceentry(std::shared_ptr<serviceentry_impl>& _entry, const std::vector<std::shared_ptr<option_impl>>& _options,
                               bool _unicast_flag, std::vector<std::shared_ptr<message_impl>>& _resubscribes, bool _received_via_multicast,
@@ -305,7 +308,9 @@ private:
     requests_t requested_;
     std::mutex requested_mutex_;
     std::map<service_t, std::map<instance_t, std::map<eventgroup_t, std::shared_ptr<subscription>>>> subscribed_;
-    std::recursive_mutex subscribed_mutex_;
+    // Never hold while calling host_ functions that can call back into
+    // subscribe/unsubscribe (e.g. add_routing_info, on_subscribe_ack).
+    std::mutex subscribed_mutex_;
 
     std::mutex serialize_mutex_;
     std::mutex deserialize_mutex_;
@@ -408,6 +413,8 @@ private:
     sd_acceptance_handler_t sd_acceptance_handler_;
 
     std::mutex offer_mutex_;
+    // Serializes SD message processing (unicast and multicast receives run concurrently) and keeps
+    // check_ttl() from expiring routing info while a message refreshes it. check_ttl() only try-locks it.
     std::mutex check_ttl_mutex_;
     // Number of consecutive check_ttl() runs that could not call update_routing_info().
     // Only touched by the ttl timer handler.

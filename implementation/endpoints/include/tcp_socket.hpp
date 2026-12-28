@@ -32,6 +32,7 @@ public:
 
     virtual void close(boost::system::error_code&) = 0;
 
+    static constexpr auto shutdown_receive = boost::asio::ip::tcp::socket::shutdown_receive;
     static constexpr auto shutdown_both = boost::asio::ip::tcp::socket::shutdown_both;
 };
 

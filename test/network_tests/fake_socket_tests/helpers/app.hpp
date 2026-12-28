@@ -45,6 +45,12 @@ public:
     [[nodiscard]] bool start();
 
     /**
+     * Must be called before start(). Registered with
+     * vsomeip::application::register_routing_ready_handler() after init().
+     */
+    void set_routing_ready_handler(vsomeip::routing_ready_handler_t _handler);
+
+    /**
      * if running has been called:
      * 1. calls vsomeip::clear_all_handlers()
      * 2. calls vsomeip::stop()
@@ -154,6 +160,7 @@ private:
     void offer(event_ids const& _ei, vsomeip::event_type_e _et);
 
     bool is_running_{false};
+    vsomeip::routing_ready_handler_t routing_ready_handler_;
     std::shared_ptr<vsomeip::application> app_;
     std::thread runner_;
 };

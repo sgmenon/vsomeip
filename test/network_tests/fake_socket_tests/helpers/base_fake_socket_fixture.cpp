@@ -41,6 +41,11 @@ void base_fake_socket_fixture::create_app(std::string const& _name) {
     LOCAL_LOG << "Application: " << _name << " is created";
 }
 
+app* base_fake_socket_fixture::find_app(std::string const& _name) {
+    auto const it = name_to_client_.find(_name);
+    return it == name_to_client_.end() ? nullptr : it->second.get();
+}
+
 app* base_fake_socket_fixture::start_client(std::string const& _name) {
     LOCAL_LOG << "Application: " << _name << " will be started";
     auto const it = name_to_client_.find(_name);
@@ -129,6 +134,12 @@ void base_fake_socket_fixture::clear_command_record(std::string const& _from, st
 [[nodiscard]] bool base_fake_socket_fixture::wait_for_command(std::string const& _from, std::string const& _to, protocol::id_e _id,
                                                               std::chrono::milliseconds _timeout) {
     return socket_manager_->wait_for_command(_from, _to, _id, _timeout);
+}
+
+[[nodiscard]] bool base_fake_socket_fixture::closed_before(std::string const& _first_from, std::string const& _first_to,
+                                                           std::string const& _later_from, std::string const& _later_to,
+                                                           std::chrono::milliseconds _timeout) {
+    return socket_manager_->closed_before(_first_from, _first_to, _later_from, _later_to, _timeout);
 }
 
 void base_fake_socket_fixture::fail_on_bind(std::string const& _app, bool _fail) {

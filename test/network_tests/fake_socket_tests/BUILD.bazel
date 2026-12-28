@@ -14,6 +14,13 @@ filegroup(
     srcs = ["conf/multiple_client_one_process.json.in"],
 )
 
+# SD disabled, so routing becomes ready on the fake netlink interface event.
+filegroup(
+    name = "routing_ready_config",
+    testonly = True,
+    srcs = ["conf/routing_ready.json.in"],
+)
+
 cc_test(
     name = "fake_socket_tests",
     srcs = glob([
@@ -24,12 +31,14 @@ cc_test(
     # use_configuration() setenv(..., overwrite=0), so a pre-set path wins.
     data = [
         ":fake_socket_configs",
+        ":routing_ready_config",
         TSAN_SUPPRESSIONS,
     ],
     env = {
         # Overrides --config=tsan action_env; keep halt_on_error and add suppressions.
         "TSAN_OPTIONS": TSAN_OPTIONS,
         "VSOMEIP_CONFIGURATION": "$(rootpath :fake_socket_configs)",
+        "VSOMEIP_CONFIGURATION_routing_ready_router": "$(rootpath :routing_ready_config)",
     },
     includes = [
         ".",

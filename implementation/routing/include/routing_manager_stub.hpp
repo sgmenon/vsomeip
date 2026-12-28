@@ -190,6 +190,7 @@ private:
     bool is_pending_security_update_finished(pending_security_update_id_t _id);
 
     void add_pending_security_update_handler(pending_security_update_id_t _id, const security_update_handler_t& _handler);
+    security_update_handler_t take_pending_security_update_handler(pending_security_update_id_t _id);
     void add_pending_security_update_timer(pending_security_update_id_t _id);
 
     void on_message(std::vector<byte_t>&& _buffer, client_t _bound_client, const vsomeip_sec_client_t* _sec_client,
@@ -236,7 +237,8 @@ private:
     pending_security_update_id_t pending_security_update_id_;
     std::map<pending_security_update_id_t, std::unordered_set<client_t>> pending_security_updates_;
 
-    std::recursive_mutex security_update_handlers_mutex_;
+    // Never hold while invoking a handler: they are user code.
+    std::mutex security_update_handlers_mutex_;
     std::map<pending_security_update_id_t, security_update_handler_t> security_update_handlers_;
 
     std::mutex security_update_timers_mutex_;

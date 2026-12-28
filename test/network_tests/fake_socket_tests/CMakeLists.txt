@@ -8,6 +8,7 @@ project(test_with_fake_sockets LANGUAGES CXX)
 # Configure necessary files into the build directory.
 set(configuration_files
     multiple_client_one_process.json
+    routing_ready.json
 )
 configure_files("${configuration_files}")
 
@@ -31,6 +32,7 @@ add_executable(${PROJECT_NAME}
     helpers/to_string.cpp
     main.cpp
     test_connection_restoration.cpp
+    test_routing_ready_handler.cpp
     test_write_buffer_count.cpp
     ${VSIP_PROTOCOL_SRCS}
 )

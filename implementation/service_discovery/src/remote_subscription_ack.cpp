@@ -15,31 +15,32 @@ remote_subscription_ack::remote_subscription_ack(const boost::asio::ip::address&
     messages_.push_back(std::make_shared<message_impl>());
 }
 
-bool remote_subscription_ack::is_complete() const {
-    return is_complete_;
-}
-
 void remote_subscription_ack::complete() {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     is_complete_ = true;
 }
 
-bool remote_subscription_ack::is_done() const {
-    return is_done_;
-}
-
-void remote_subscription_ack::done() {
+bool remote_subscription_ack::try_finish() {
+    std::lock_guard<std::mutex> its_lock(mutex_);
+    if (!is_complete_ || is_done_ || is_pending_unlocked()) {
+        return false;
+    }
     is_done_ = true;
+    return true;
 }
 
 std::vector<std::shared_ptr<message_impl>> remote_subscription_ack::get_messages() const {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     return messages_;
 }
 
 std::shared_ptr<message_impl> remote_subscription_ack::get_current_message() const {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     return messages_.back();
 }
 
 std::shared_ptr<message_impl> remote_subscription_ack::add_message() {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     messages_.emplace_back(std::make_shared<message_impl>());
     return messages_.back();
 }
@@ -48,7 +49,7 @@ boost::asio::ip::address remote_subscription_ack::get_target_address() const {
     return target_address_;
 }
 
-bool remote_subscription_ack::is_pending() const {
+bool remote_subscription_ack::is_pending_unlocked() const {
     for (const auto& its_subscription : subscriptions_) {
         if (its_subscription->is_pending() && its_subscription->get_answers() != 0) {
             return true;
@@ -58,19 +59,13 @@ bool remote_subscription_ack::is_pending() const {
 }
 
 std::set<std::shared_ptr<remote_subscription>> remote_subscription_ack::get_subscriptions() const {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     return subscriptions_;
 }
 
 void remote_subscription_ack::add_subscription(const std::shared_ptr<remote_subscription>& _subscription) {
+    std::lock_guard<std::mutex> its_lock(mutex_);
     subscriptions_.insert(_subscription);
-}
-
-bool remote_subscription_ack::has_subscription() const {
-    return (0 < subscriptions_.size());
-}
-
-std::unique_lock<std::recursive_mutex> remote_subscription_ack::get_lock() {
-    return std::unique_lock<std::recursive_mutex>(mutex_);
 }
 
 } // namespace sd

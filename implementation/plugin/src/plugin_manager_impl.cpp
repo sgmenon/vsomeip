@@ -68,10 +68,12 @@ create_plugin_func find_static_plugin(plugin_type_e _type) {
 } // namespace
 
 std::shared_ptr<plugin> plugin_manager_impl::get_plugin(plugin_type_e _type, const std::string& _name) {
-    std::lock_guard<std::recursive_mutex> its_lock_start_stop(plugins_mutex_);
-    auto its_type = plugins_.find(_type);
-    if (its_type != plugins_.end() && !its_type->second.empty()) {
-        return its_type->second.begin()->second;
+    {
+        std::scoped_lock its_lock(plugins_mutex_);
+        auto its_type = plugins_.find(_type);
+        if (its_type != plugins_.end() && !its_type->second.empty()) {
+            return its_type->second.begin()->second;
+        }
     }
 
     const create_plugin_func its_create = find_static_plugin(_type);
@@ -86,8 +88,8 @@ std::shared_ptr<plugin> plugin_manager_impl::get_plugin(plugin_type_e _type, con
         VSOMEIP_ERROR << "Plugin registered for type " << static_cast<int>(_type) << " does not match it. Ignoring.";
         return nullptr;
     }
-    add_plugin(its_plugin, its_plugin->get_plugin_name());
-    return its_plugin;
+    const std::string its_name = its_plugin->get_plugin_name();
+    return add_plugin(std::move(its_plugin), its_name, nullptr);
 }
 
 std::shared_ptr<plugin> plugin_manager_impl::load_plugin(const std::string& _library, plugin_type_e _type, uint32_t _version) {
@@ -96,8 +98,17 @@ std::shared_ptr<plugin> plugin_manager_impl::load_plugin(const std::string& _lib
 }
 
 bool plugin_manager_impl::unload_plugin(plugin_type_e _type) {
-    std::lock_guard<std::recursive_mutex> its_lock_start_stop(plugins_mutex_);
-    return plugins_.erase(_type) > 0;
+    std::map<std::string, std::shared_ptr<plugin>> its_plugins;
+    {
+        std::scoped_lock its_lock(plugins_mutex_);
+        const auto found_plugins = plugins_.find(_type);
+        if (found_plugins == plugins_.end()) {
+            return false;
+        }
+        its_plugins = std::move(found_plugins->second);
+        plugins_.erase(found_plugins);
+    }
+    return !its_plugins.empty();
 }
 
 void* plugin_manager_impl::load_library(const std::string& _path) {
@@ -118,12 +129,14 @@ void plugin_manager_impl::unload_library(void* _handle) {
 #else // VSOMEIP_STATIC_PLUGINS
 
 std::shared_ptr<plugin> plugin_manager_impl::get_plugin(plugin_type_e _type, const std::string& _name) {
-    std::lock_guard<std::recursive_mutex> its_lock_start_stop(plugins_mutex_);
-    auto its_type = plugins_.find(_type);
-    if (its_type != plugins_.end()) {
-        auto its_name = its_type->second.find(_name);
-        if (its_name != its_type->second.end()) {
-            return its_name->second;
+    {
+        std::scoped_lock its_lock(plugins_mutex_);
+        auto its_type = plugins_.find(_type);
+        if (its_type != plugins_.end()) {
+            auto its_name = its_type->second.find(_name);
+            if (its_name != its_type->second.end()) {
+                return its_name->second;
+            }
         }
     }
     return load_plugin(_name, _type, 1);
@@ -138,9 +151,7 @@ std::shared_ptr<plugin> plugin_manager_impl::load_plugin(const std::string& _lib
             auto its_plugin = (*its_create_func)();
             if (its_plugin) {
                 if (its_plugin->get_plugin_type() == _type && its_plugin->get_plugin_version() == _version) {
-                    handles_[_type][_library] = handle;
-                    add_plugin(its_plugin, _library);
-                    return its_plugin;
+                    return add_plugin(std::move(its_plugin), _library, handle);
                 } else {
                     VSOMEIP_ERROR << "Plugin version mismatch. Ignoring plugin " << its_plugin->get_plugin_name();
                 }
@@ -152,25 +163,40 @@ std::shared_ptr<plugin> plugin_manager_impl::load_plugin(const std::string& _lib
 }
 
 bool plugin_manager_impl::unload_plugin(plugin_type_e _type) {
-    std::lock_guard<std::recursive_mutex> its_lock_start_stop(plugins_mutex_);
-    const auto found_handle = handles_.find(_type);
-    if (found_handle != handles_.end()) {
-        for (const auto& its_name : found_handle->second) {
-#ifdef _WIN32
-            FreeLibrary((HMODULE)its_name.second);
-#else
-            if (dlclose(its_name.second)) {
-                VSOMEIP_ERROR << "Unloading failed: (" << dlerror() << ")";
-            }
-#endif
+    std::map<std::string, std::shared_ptr<plugin>> its_plugins;
+    std::map<std::string, void*> its_handles;
+    {
+        std::scoped_lock its_lock(plugins_mutex_);
+        const auto found_handle = handles_.find(_type);
+        if (found_handle == handles_.end()) {
+            VSOMEIP_ERROR << "plugin_manager_impl::unload_plugin didn't find plugin"
+                          << " type:" << static_cast<int>(_type);
+            return false;
         }
+        its_handles = std::move(found_handle->second);
         handles_.erase(found_handle);
-    } else {
-        VSOMEIP_ERROR << "plugin_manager_impl::unload_plugin didn't find plugin"
-                      << " type:" << static_cast<int>(_type);
-        return false;
+
+        const auto found_plugins = plugins_.find(_type);
+        if (found_plugins != plugins_.end()) {
+            its_plugins = std::move(found_plugins->second);
+            plugins_.erase(found_plugins);
+        }
     }
-    return plugins_.erase(_type);
+
+    // The plugin objects' code lives in the libraries, so they must be gone before dlclose.
+    const bool its_result = !its_plugins.empty();
+    its_plugins.clear();
+
+    for (const auto& its_name : its_handles) {
+#ifdef _WIN32
+        FreeLibrary((HMODULE)its_name.second);
+#else
+        if (dlclose(its_name.second)) {
+            VSOMEIP_ERROR << "Unloading failed: (" << dlerror() << ")";
+        }
+#endif
+    }
+    return its_result;
 }
 
 void* plugin_manager_impl::load_library(const std::string& _path) {
@@ -233,8 +259,26 @@ void plugin_manager_impl::unload_library(void* _handle) {
 
 #endif // VSOMEIP_STATIC_PLUGINS
 
-void plugin_manager_impl::add_plugin(const std::shared_ptr<plugin>& _plugin, const std::string& _name) {
-    plugins_[_plugin->get_plugin_type()][_name] = _plugin;
+std::shared_ptr<plugin> plugin_manager_impl::add_plugin(std::shared_ptr<plugin> _plugin, const std::string& _name, void* _handle) {
+    const auto its_type = _plugin->get_plugin_type();
+    std::shared_ptr<plugin> its_existing;
+    {
+        std::scoped_lock its_lock(plugins_mutex_);
+        auto& its_slot = plugins_[its_type][_name];
+        if (!its_slot) {
+            its_slot = _plugin;
+            if (_handle) {
+                handles_[its_type][_name] = _handle;
+            }
+            return its_slot;
+        }
+        its_existing = its_slot;
+    }
+
+    // Another thread loaded the same plugin first: keep its instance and drop ours.
+    _plugin.reset();
+    unload_library(_handle);
+    return its_existing;
 }
 
 } // namespace vsomeip_v3
